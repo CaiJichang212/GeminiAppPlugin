@@ -1,0 +1,6 @@
+# Append to ~/.codex/config.toml (replace <YOUR_USERNAME>; or use /usr/bin/python3 if Homebrew Python is not installed)
+[mcp_servers.gemini-app]
+command = "/opt/homebrew/bin/python3"
+args = ["/Users/<YOUR_USERNAME>/.local/share/geminidock/mcp_server.py"]
+env = { PATH = "/opt/homebrew/bin:/usr/local/bin:/Users/<YOUR_USERNAME>/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
+tool_timeout_sec = 3600

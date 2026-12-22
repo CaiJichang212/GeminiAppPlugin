@@ -1,0 +1,12 @@
+{
+  "name": "gemini-app",
+  "displayName": "Gemini App (GeminiDock v2.0)",
+  "version": "2.0.0",
+  "description": "True-background macOS Gemini.app Task mode automation (v2.0): 1-task-1-dedicated-conversation isolation, CFPreferences exact folder mounting with LRU(20), Carbon/Neon smart routing with seamless Helium quota downgrade, out-of-lock async renaming, corner stealth anchor + mandatory Cmd+H hiding, 4-way FIFO concurrency governor, and native kqueue millisecond wakeup.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "派发一个独立后台任务给 Gemini App（Carbon 模型）补齐当前模块的单元测试并等待结果",
+    "用 Neon 模型深度分析当前项目的架构瓶颈并输出结构化评审报告",
+    "检查 Gemini App 后台任务状态、查看历史自动化会话并在 dry-run 下预览清理清单"
+  ]
+}
