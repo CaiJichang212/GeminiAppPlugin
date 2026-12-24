@@ -840,6 +840,8 @@ final class BackgroundWindowGuard {
     private var watcherQueue = DispatchQueue(label: "com.geminidock.fgwatcher", qos: .userInteractive)
     private var watcherTimer: DispatchSourceTimer?
     private var fgSamples: Int = 0
+    private var consecutiveFgTicks: Int = 0
+    private var lastYieldTs: TimeInterval = 0
     private var finished: Bool = false
     private var cachedSummary: GuardSummary?
 
@@ -914,13 +916,47 @@ final class BackgroundWindowGuard {
         startForegroundWatcher()
     }
 
+    private func activateNonGeminiFallback() {
+        let geminiPID = app.processIdentifier
+        if let prev = prevNonGeminiApp,
+           prev.bundleIdentifier != "com.apple.finder",
+           restorePreviousNonGeminiApp(prev, geminiPID: geminiPID) {
+            return
+        }
+        // Prefer real host IDE / regular visible app over windowless Finder when yielding focus away from Gemini
+        let fallbacks = ["com.google.antigravity", "com.exafunction.windsurf", "com.todesktop.230313mzl4w4u92", "com.apple.finder"]
+        for bid in fallbacks {
+            if let cand = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first(where: { !$0.isTerminated }),
+               restorePreviousNonGeminiApp(cand, geminiPID: geminiPID) {
+                self.prevNonGeminiApp = cand
+                self.prevAppName = cand.localizedName ?? bid
+                if bid != "com.apple.finder" {
+                    return
+                }
+            }
+        }
+        if let prev = prevNonGeminiApp {
+            _ = restorePreviousNonGeminiApp(prev, geminiPID: geminiPID)
+        }
+    }
+
     private func startForegroundWatcher() {
         let timer = DispatchSource.makeTimerSource(queue: watcherQueue)
         timer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !self.finished else { return }
             if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == kGeminiBundleID {
                 self.fgSamples += 1
+                self.consecutiveFgTicks += 1
+                let nowTs = Date().timeIntervalSince1970
+                if (self.keepHidden || self.keepCornerActive),
+                   self.consecutiveFgTicks >= 2,
+                   (nowTs - self.lastYieldTs) >= 0.20 {
+                    self.lastYieldTs = nowTs
+                    self.activateNonGeminiFallback()
+                }
+            } else {
+                self.consecutiveFgTicks = 0
             }
         }
         self.watcherTimer = timer
