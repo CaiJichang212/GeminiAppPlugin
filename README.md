@@ -1,6 +1,6 @@
 <div align="center">
   <img src="assets/logo.svg" alt="GeminiDock Logo" width="108" />
-  <h1>GeminiAppPlugin (GeminiDock v2.0)</h1>
+  <h1>GeminiAppPlugin (GeminiDock v2.1)</h1>
   <p>
     <strong>把 macOS 原生 Gemini.app 任务模式升级为单任务隔离、真后台零打扰、kqueue 毫秒级唤醒的 CLI 与 6 工具 MCP 子代理引擎</strong>
   </p>
@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/GeminiAppPlugin/releases/tag/v2.0"><img src="https://img.shields.io/badge/Version-v2.0.0-blue?style=flat-square" alt="Version" /></a>
+    <a href="https://github.com/CaiJichang212/GeminiAppPlugin/releases"><img src="https://img.shields.io/badge/Version-v2.1.0-blue?style=flat-square" alt="Version" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" /></a>
     <a href="https://github.com/CaiJichang212/GeminiAppPlugin/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/GeminiAppPlugin?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/GeminiAppPlugin/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/GeminiAppPlugin?style=flat-square&logo=git" alt="GitHub Forks" /></a>
@@ -35,17 +35,17 @@
 
 ---
 
-> **一句话定位**：输入 `project_dir` 与任务书 → 通过 `CFPreferences` 无感挂载目录、双锁 4 路 FIFO 并发调度与屏幕边角隐身派发 → 借助原生 `kqueue` 毫秒级回收带 `DONE` 标记的 `result.md`。
+> **一句话定位**：输入 `project_dir` 与盘上任务书 `brief_path` → 经三重空白草稿页门禁、派发锁内 `<0.5s` 原地原子改名、4 路 FIFO 并发调度与活跃期右下角隐身常驻执行 → 全自动放行确认卡并借助原生 `kqueue` 毫秒级回收带 `DONE` 标记的 `result.md`。
 
 <a id="features"></a>
-## ✨ 核心特性
+## ✨ 核心特性（v2.1）
 
-- **单任务单新建会话 + 4 路 FIFO 并发队列（R1）**：彻底废除跨任务复用池，每次 `dispatch` 自动新建 1 个专属 Task 会话，完结即封存；跨项目追问立即以退出码 `22` 拦截。拆分 `state_file.lock`（`<5ms`）与 `ui_ax.lock`（`~3s`），默认 `MAX_CONCURRENT_TASKS = 4` 自动排队，原生 `select.kqueue`（`EVFILT_VNODE`）实现 `<10ms` 完工唤醒与槽位接棒。
-- **精确项目目录无感挂载 + LRU(20) 书签管理（R2）**：经 `CFPreferencesSetAppValue` + `CFPreferencesAppSynchronize("com.google.GeminiMacOS")` 自动注入当前 `project_dir` 标准 UUID 书签；优先精确挂载（`exact`），未热加载平滑回退最深已连接父目录（`parent_fallback`）。`auto_bookmarks.json` 仅对插件注入的已完结子目录做 LRU(20) 清理，**100% 保护用户手动父目录书签**。
-- **智能双档模型路由 + 限额无缝降级 `Helium`（R3）**：精准映射 `代码和复杂工作 ↔ Carbon`、`更深入的分析 ↔ Neon`、`日常帮助 ↔ Helium（氦）`。工程/代码默认命中 `Carbon`，分析/调研（`task_type="analysis"`）命中 `Neon`；遇 5 小时配额置灰时不中断任务，无缝降级 `Helium` 并透明标记 `model_downgraded=true` 与 `quota_reset_hint`。
-- **锁外异步改名 + 白名单历史清理（R4）**：自动提炼 `[项目短名] 任务摘要`（≤30 字），发词释放主锁后由独立后台进程 `_bg-rename` 异步重命名（`0ms` 启动阻塞）；提供 `prune-history`（默认 `--dry-run`），仅清理 `task_registry.json` 登记的自动化会话，100% 保护用户手动聊天。
-- **右下角隐身锚点 + 强制 `⌘H` 隐藏 + 真实前台计时（R5）**：`BackgroundWindowGuard` 持久化 `last_non_gemini_app.json`（杜绝 `prev_app="Gemini"` 自锁），触碰菜单瞬间将窗口静默移至 Quartz 右下角屏外 `(maxX-6, maxY-6)`，结束后立即 `⌘H` 隐藏并归还焦点，25ms 真实采样 `foreground_sec`；随时可用 `geminidock show` 还原居中窗口。
-- **标准插件包 + MCP Server v2.0 六大工具（R6）**：零第三方 Python 依赖，提供 `dispatch`、`followup`、`wait_done`、`status`、`cancel`、`prune_history` 六工具闭环，内置 `doctor.sh` 一键环境体检与 `colab-gpu` 扩展技能。
+- **单任务隔离 + 三重空白草稿门禁 + 防重派**：每次 `dispatch` 独占新建 1 个 Task 会话，三重空白草稿页门禁杜绝误写旧会话；同目录同任务书已有活任务以退出码 `23` 拦截，跨项目追问以退出码 `22` 拦截。双锁（`state_file.lock` `<5ms` + `ui_ax.lock`）+ 4 路 FIFO 并发队列（排队超时 `exit 21`）+ 原生 `select.kqueue`（`EVFILT_VNODE`）`<10ms` 唤醒。
+- **全自动确认卡放行 + 首屏零滚动批量巡检**：首屏零滚动批量巡检活跃会话状态，遇确认卡片按优先级 **`在此对话中允许` > `允许一次` > `允许`** 自动放行，最大限度消除人工介入卡死。
+- **派发锁内 `<0.5s` 原地原子改名 + 保留最新 40 条非置顶瘦身**：自动提炼 `[项目短名] 任务摘要`（≤30 字）并在释放派发锁前 `<0.5s` 原地原子改名，消除侧栏定位竞态；历史瘦身默认**保留最新 40 条非置顶自动化会话**（`prune-history --keep 40 --dry-run`），100% 保护用户手动与置顶对话。
+- **活跃期右下角常驻 + 空闲 30s 自动隐藏**：`BackgroundWindowGuard` 持久化 `last_non_gemini_app.json`（严格排除 Gemini 自身），活跃期将窗口静默锚定于右下角屏外 `(maxX-6, maxY-6)` 不抢焦点，全部任务空闲 30s 后自动 `⌘H` 隐藏；随时可用 `geminidock show` 还原居中窗口。
+- **目录挂载边界透明 + 智能双档路由与配额熔断**：运行中 `Gemini.app` 启动时读取书签，因此「顶层工作根父目录一次手动关联 + `parent_fallback` 子目录隔离」是运行期常态，`CFPreferences` 自动书签（LRU(20)）用于冷启前预注册优化。默认按 `task_type` 路由 `Carbon` / `Neon`，5 小时限额无缝降级 `Helium`，生图或关键配额耗尽以退出码 `20`（`OUT_OF_QUOTA`）快速熔断。
+- **零依赖 6 工具 MCP Server v2.1**：提供 `dispatch`、`followup`、`wait_done`、`status`、`cancel`、`prune_history`；支持盘上 `brief_path` / `text_path` 传参、结果默认 `max_result_chars=4000`、`running` 状态零正文返回，并内置 `doctor.sh` 体检与 `colab-gpu` 扩展技能。
 
 ---
 
@@ -54,28 +54,27 @@
 
 ```mermaid
 flowchart LR
-    A["MCP / CLI 派发\ndispatch / followup"] -->|"状态锁 <5ms"| B["4路 FIFO 队列\ntask_registry.json"]
-    B -->|"CFPreferences 注入"| C["精确目录挂载\nexact / parent_fallback"]
-    C -->|"UI 锁 ~3s + 边角隐身"| D["Gemini.app Task 模式\nCarbon / Neon / Helium"]
-    D -.->|"锁外 0ms 异步"| E["_bg-rename\n[项目短名] 摘要"]
-    D -->|"kqueue EVFILT_VNODE"| F["<10ms 完工唤醒\nresult.md + DONE"]
+    A["MCP / CLI 派发\nbrief_path / text_path"] -->|"防重派 exit 23\n状态锁 <5ms"| B["4路 FIFO 队列\ntask_registry.json"]
+    B -->|"顶层父目录 + parent_fallback\nCFPreferences 预注册"| C["三重空白草稿门禁\n锁内 <0.5s 原地改名"]
+    C -->|"活跃期右下角常驻\n空闲 30s ⌘H 隐藏"| D["Gemini.app Task 模式\n首屏巡检 + 自动放行确认卡"]
+    D -->|"kqueue EVFILT_VNODE"| E["<10ms 完工唤醒\nresult.md + DONE"]
 ```
 
-完整架构与状态文件布局（`/tmp/gemini-app-run-state/`）详见 [docs/architecture-v2.md](./docs/architecture-v2.md)。
+完整架构、目录挂载现实与状态文件布局（`/tmp/gemini-app-run-state/`）详见 [docs/architecture-v2.md](./docs/architecture-v2.md)。
 
 ---
 
 <a id="benchmarks"></a>
-## ⚡ 实战效能对比（v1.x vs v2.0）
+## ⚡ 演进对比（v1.x vs v2.0 vs v2.1）
 
-| 维度 | v1.4.0 旧架构痛点 | v2.0 新架构实测方案 |
-| :--- | :--- | :--- |
-| **会话隔离** | 跨任务 `conv_pool` 复用池 + 侧栏 15 条盲扫，易串话 | **1 Task = 1 Dedicated Conv**，跨项目追问 `exit 22` 硬拦截 |
-| **目录挂载** | 仅挂共享父目录，无物理项目边界 | `CFPreferences` 自动注入 UUID 书签，支持 `exact` + `parent_fallback` + LRU(20) |
-| **模型调度** | 94/94 任务裸奔 `default`，限额静默掉氦或报错 | `Carbon` / `Neon` 自动路由，配额置灰无缝降级 `Helium` 并透传标记 |
-| **命名阻塞** | MCP 0 改名 / CLI 同步改名阻塞 `+5.8s` | 放锁后 `_bg-rename` 异步改名，**`0ms` 启动阻塞** |
-| **桌面打扰** | `prev_app="Gemini"` 焦点自锁占屏，谎报 `0.0s` | 右下角屏外隐身锚点 + 强制 `⌘H` 隐藏 + 25ms 真实采样 `foreground_sec` |
-| **完工等待** | 固定轮询延迟高、缺少实时 `pid_alive` 校验 | 原生 `select.kqueue` **零轮询 `<10ms` 唤醒** + 实时进程存活核验 |
+| 维度 | v1.x 旧架构 | v2.0 架构 | v2.1 现行方案 |
+| :--- | :--- | :--- | :--- |
+| **会话隔离与防重派** | 共享复用池易串话 | 1 Task = 1 Conv + 跨项目 `exit 22` | 新增**三重空白草稿页门禁** + 重复活任务 `exit 23` + 队列超时 `exit 21` |
+| **确认卡与巡检** | 人工手动点确认、翻页慢 | 基础自动轮询 | **首屏零滚动批量巡检** + 全自动确认卡放行（`在此对话中允许` > `允许一次` > `允许`） |
+| **会话改名** | 无改名或阻塞 `+5.8s` | 锁外异步 `_bg-rename` | **派发锁内 `<0.5s` 原地原子改名**，零侧栏竞态 |
+| **窗口隐身与历史维护** | 抢焦点、会话无限堆积 | 每次显隐 + `keep=50` | **活跃期右下角常驻 + 空闲 30s 自动隐藏** + 保留最新 **40 条非置顶**自动化会话 |
+| **模型与配额熔断** | 裸奔默认模型 | `Carbon`/`Neon` 路由 + `Helium` 降级 | 新增独立 `exit 20`（`OUT_OF_QUOTA`）熔断，避免盲重试 |
+| **MCP 上下文效率** | 3 工具内联全文 | 6 工具 + `kqueue` 唤醒 | 支持盘上 **`brief_path`/`text_path`**、`max_result_chars=4000`、**`running` 零正文** |
 
 ---
 
@@ -84,21 +83,21 @@ flowchart LR
 
 ### 1. 环境准备
 - Apple Silicon Mac (`arm64`) + macOS 15 (Sequoia)+
-- 已安装并登录 `/Applications/Gemini.app`
+- 已安装并登录 `/Applications/Gemini.app`，并在 **设置（`⌘,`）→ 任务 → 关联的文件夹** 中关联顶层工作父目录（如 `~/projects`）
 - 系统自带 Python 3.9+ 与 Xcode Command Line Tools（用于编译 `ax_helper.swift`，零第三方依赖）
 
 ### 2. 一键安装与编译部署
 ```bash
 git clone https://github.com/CaiJichang212/GeminiAppPlugin.git
-bash GeminiAppPlugin/install.sh
+bash GeminiAppPlugin/install.sh --add-path
 ```
-> 自动编译 `gemini-ax-helper`，并同步部署到 `~/.local/share/geminidock`、`~/.local/bin`（`gemini-app-run` / `geminidock`）与 `~/.agents/skills/gemini-app`。
+> 自动编译 `gemini-ax-helper`（独立 Swift 模块缓存），清理旧版残留（`run_status.py`、`MAIN-USE.md`），部署 `~/.local/bin/{geminidock,gemini-app-run}` 与 `~/.agents/skills/gemini-app/SKILL.md`，并同步导出 Antigravity MCP 工具 Schema。
 
 ### 3. 一键环境体检
 ```bash
 bash GeminiAppPlugin/scripts/doctor.sh
 ```
-> 自动校验 macOS 辅助功能（TCC）权限、6 工具 MCP 握手与防套娃护栏。
+> 自动校验 macOS 辅助功能（TCC）权限、当前激活账号模型开关、6 工具 MCP 握手与防套娃护栏。
 
 ### 4. 最小运行示例
 ```bash
@@ -116,19 +115,19 @@ geminidock \
 <a id="mcp-cli"></a>
 ## 🔧 MCP 工具链、CLI 与目录结构
 
-### MCP Server v2.0 六大工具
+### MCP Server v2.1 六大工具
 
 | 工具 | 关键参数 | 核心作用 |
 | :--- | :--- | :--- |
-| `dispatch` | `dir`, `brief_text`, `title?`, `model?`, `task_type?`, `timeout_min?` | 新建独立会话并执行起飞握手（拿到 `conv_id` 或确认 `queued` 即返回） |
-| `wait_done` | `task_id`, `wait_seconds=145` | 基于 `select.kqueue` 零轮询阻塞等待，毫秒级拿回完整 `result.md` |
-| `followup` | `task_id` / `conv_id`, `dir`, `text`, `model?` | 仅限**同一任务同一目录**追问续做（跨项目以 `exit 22` 拒绝） |
-| `status` | `task_id?`, `dir?`, `all?` | 实时校验 `pid_alive` 消灭假 `running`，支持按 `dir` 过滤防串读 |
+| `dispatch` | `dir`, `brief_path` (推荐) / `brief_text`, `title?`, `model?`, `task_type?`, `timeout_min?`, `max_result_chars=4000` | 新建独立会话并执行起飞握手（`running`/`queued` 零正文返回） |
+| `wait_done` | `task_id`, `wait_seconds=145`, `max_result_chars=4000` | 基于 `select.kqueue` 零轮询阻塞等待，毫秒级回收 `result.md` |
+| `followup` | `task_id` / `conv_id`, `dir`, `text_path` (推荐) / `text`, `model?` | 仅限**同一任务同一目录**追问续做（跨项目以 `exit 22` 拒绝） |
+| `status` | `task_id?`, `dir?`, `all?`, `max_result_chars=4000` | 实时校验 `pid_alive` 消灭假 `running`，`running` 状态零正文 |
 | `cancel` | `task_id` | 发送 `SIGTERM` 优雅 `stop-conv` 并释放并发槽，零脏状态残留 |
-| `prune_history` | `keep=50`, `older_than_days?`, `dry_run=true` | 仅清理 `task_registry.json` 白名单自动化会话，100% 保护手动对话 |
+| `prune_history` | `keep=40`, `older_than_days?`, `dry_run=true` | 仅清理 `task_registry.json` 登记的非置顶自动化会话，100% 保护手动与置顶对话 |
 
 <details>
-<summary><strong>点击展开：CLI 常用命令、退出码速查与仓库目录树</strong></summary>
+<summary><strong>点击展开：CLI 常用命令、完整退出码对照表与仓库目录树</strong></summary>
 
 #### CLI 常用命令
 ```bash
@@ -138,40 +137,51 @@ geminidock --dir /path/to/project --brief /tmp/analysis.md --task-type analysis 
 # 同任务追问（强校验项目归属）
 geminidock --dir /path/to/project --followup-task-id <task_id> --brief /tmp/followup.md
 
-# 状态查看、优雅取消、恢复居中窗口、白名单清理预览
+# 状态查看、优雅取消、恢复居中窗口、非置顶历史瘦身预览
 geminidock status --dir /path/to/project
 geminidock cancel --task-id <task_id>
 geminidock show
-geminidock prune-history --keep 50 --dry-run
+geminidock prune-history --keep 40 --dry-run
 ```
 
-#### 常见退出码
+#### 完整退出码对照表（v2.1）
 | 退出码 | 含义与排查建议 |
-| :--- | :--- |
+| :---: | :--- |
 | `0` | 成功完成（`result.md` 末行已落盘 `DONE`） |
+| `2` | CLI 参数错误或路径不存在 |
 | `10` | 缺少 macOS 辅助功能权限（在「隐私与安全性 → 辅助功能」勾选宿主应用与 `gemini-ax-helper`） |
-| `13` | 目录未连接且无已连接父目录兜底，或锁屏/未就绪下无法挂载 |
-| `16` / `17` / `124` | 停机缺 `DONE`（含配额熔断）/ 等人工确认超时 / 总超时 |
-| `18` | 追问目标会话未登记或仍在运行中 |
-| `22` | **跨项目追问被拒绝**（禁止跨目录 `followup`，请改用独立 `dispatch`） |
+| `11` | `/Applications/Gemini.app` 未安装或主窗口不可用 |
+| `12` | 会话创建、三重空白草稿页门禁或任务模式切换失败 |
+| `13` | 目录未连接且无已连接父目录兜底，或在锁屏/未就绪下无法挂载 |
+| `14` | 输入框写入或点击发送失败 |
+| `15` | `gemini-ax-helper` 编译或执行异常 |
+| `16` | 会话提前停机缺 `DONE`（自动续跑耗尽） |
+| `17` | 存在未自动放行的确认卡片，等待人工确认超时 |
+| `18` | 追问目标会话未登记或原任务仍在运行中 |
+| `19` | 运行中会话丢失或意外关闭 |
+| `20` | **`OUT_OF_QUOTA` 配额耗尽熔断**（切其他后端，禁止盲重试） |
+| `21` | **并发队列等待超时**（先 `status` 检查或 `cancel` 积压任务） |
+| `22` | **跨项目追问被拒绝**（改用新 `dispatch`） |
+| `23` | **同目录同任务书已有活任务**（防重派拒，等待原 `task_id` 或先 `cancel`） |
+| `124` | 任务总超时 |
+| `130` | 收到 `SIGINT` / `SIGTERM` 优雅中止 |
 
 #### 仓库目录树
 ```text
 GeminiAppPlugin/
-├── plugin.json                  # Antigravity 插件元数据（v2.0.0）
+├── plugin.json                  # Antigravity 插件元数据（v2.1.0）
 ├── gemini-app-run               # 核心调度器、双锁 FIFO 队列、kqueue 与 CLI
-├── ax_helper.swift              # macOS Accessibility & BackgroundWindowGuard 引擎
-├── mcp_server.py                # 6 工具 MCP Server（零第三方依赖）
-├── run_status.py                # 状态观测与 pid_alive 实时核验
+├── ax_helper.swift              # macOS Accessibility、自动确认放行与边角隐身引擎
+├── mcp_server.py                # 6 工具 MCP Server v2.1（零第三方依赖）
 ├── colab_mcp_bridge.py          # Google Colab MCP 桥接扩展
 ├── install.sh / uninstall.sh    # 一键编译部署与卸载脚本
 ├── setup-mcp.sh / setup-colab.sh
 ├── scripts/
-│   ├── doctor.sh                # 一键环境与 MCP 握手诊断
-│   └── setup-agent.sh           # 代理宿主自动接入配置
+│   ├── doctor.sh                # 一键环境、动态账号开关与 MCP 握手诊断
+│   └── setup-agent.sh           # 代理宿主自动接入与 MCP Schema 同步
 ├── skills/
-│   ├── gemini-app/SKILL.md      # 主技能操作规范
-│   └── colab-gpu/SKILL.md       # Colab GPU 卸载技能
+│   ├── gemini-app/SKILL.md      # 极简防误触主技能规范
+│   └── colab-gpu/SKILL.md       # Colab GPU 卸载技能（显式触发）
 ├── docs/                        # architecture-v2 / setup / reference / agents / colab-mcp / network-mcp
 ├── examples/                    # Antigravity / Cursor / Codex 配置与任务书模板
 └── tests/                       # 零依赖单元测试套件
@@ -179,7 +189,7 @@ GeminiAppPlugin/
 
 </details>
 
-更多文档请参阅：[安装配置指南](./docs/setup.md) · [参考手册](./docs/reference.md) · [多代理接入](./docs/agents.md) · [Colab MCP 桥接](./docs/colab-mcp.md) · [技能规范](./skills/gemini-app/SKILL.md)。
+更多文档请参阅：[安装配置指南](./docs/setup.md) · [技术参考手册](./docs/reference.md) · [架构说明](./docs/architecture-v2.md) · [多代理接入](./docs/agents.md) · [Colab MCP 桥接](./docs/colab-mcp.md) · [技能规范](./skills/gemini-app/SKILL.md)。
 
 ---
 
@@ -188,8 +198,9 @@ GeminiAppPlugin/
 
 | 版本 | 核心里程碑 |
 | :--- | :--- |
-| **[`v2.0`](https://github.com/CaiJichang212/GeminiAppPlugin/releases/tag/v2.0)** | 全新 GeminiDock v2.0 架构：单任务单会话隔离、4 路 FIFO + `kqueue` 唤醒、`CFPreferences` 精确目录挂载 + LRU(20)、Carbon/Neon/Helium 智能路由与降级、锁外异步改名、边角隐身守卫与 6 工具 MCP Server |
-| `v1.4.0` | 初代 `conv_pool` 复用池、基础 3 工具 MCP 与 CLI 调度原型 |
+| **`v2.1`** | 全自动确认卡放行（`在此对话中允许` > `允许一次` > `允许`）、三重空白草稿页门禁、派发锁内 `<0.5s` 原地原子改名、首屏零滚动批量巡检、活跃期右下角常驻 + 空闲 30s 自动隐藏、保留最新 40 条非置顶会话瘦身、MCP `brief_path`/`text_path` + `max_result_chars=4000` + `running` 零正文、独立退出码 `20/21/23`、Skill 极简防遮蔽与清理 `run_status.py`/`MAIN-USE.md` |
+| **[`v2.0`](https://github.com/CaiJichang212/GeminiAppPlugin/releases/tag/v2.0)** | 全新 GeminiDock v2.0 架构：单任务单会话隔离、4 路 FIFO + `kqueue` 唤醒、`CFPreferences` 书签预注册 + LRU(20)、Carbon/Neon/Helium 智能路由与降级、边角隐身守卫与 6 工具 MCP Server |
+| `v1.4.0` | 初代复用池、基础 3 工具 MCP 与 CLI 调度原型 |
 
 ---
 

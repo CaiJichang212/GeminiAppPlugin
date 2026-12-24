@@ -1,6 +1,7 @@
 ---
 name: colab-gpu
-description: 通过官方 google-colab-cli（无头 GPU 模式）与 googlecolab/colab-mcp（浏览器 Notebook 模式），将 Python 数据分析、GPU/TPU 模型训练、微调、评测、批量 ASR/OCR 或音视频处理任务卸载到 Google Colab 执行。
+disable-model-invocation: true
+description: Offload heavy Python compute, PyTorch/JAX training, fine-tuning, evaluation, or batch ASR/OCR to Google Colab via google-colab-cli (headless GPU/TPU) and colab-mcp (browser Notebook). Use ONLY when the user explicitly requests remote cloud NVIDIA GPU/TPU or Google Colab execution. Do NOT use when running routine local macOS tasks, Gemini.app Task dispatch, local CPU unit tests, or local FFmpeg/Swift rendering scripts.
 ---
 
 # 用 Google Colab 当无头 GPU 算力工作节点（`colab-mcp` + `colab` CLI）

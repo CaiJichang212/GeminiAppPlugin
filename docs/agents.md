@@ -1,8 +1,8 @@
 # 宿主 Agent 接入指南（Antigravity / Codex / Claude Code / Cursor）
 
-[← 返回中文 README](../README.md) | [English README](../README.en.md)
+[← 返回中文 README](../README.md) | [English README](../README_EN.md)
 
-项目内置了一键幂等接入脚本 [scripts/setup-agent.sh](../scripts/setup-agent.sh)，可自动完成 **零依赖 stdio MCP Server**（`dispatch` / `followup` / `status`）、**`gemini-app` Skill** 与 **规则片段** 的配置。
+项目内置了一键幂等接入脚本 [scripts/setup-agent.sh](../scripts/setup-agent.sh)，可自动完成 **零依赖 6 工具 stdio MCP Server v2.1**（`dispatch` / `followup` / `wait_done` / `status` / `cancel` / `prune_history`）与 **`gemini-app` Skill** 的配置。
 
 ---
 
@@ -29,7 +29,7 @@ bash scripts/setup-agent.sh --agent cursor
 ## 为什么必须锁定 `python3` 绝对路径与 `PATH`？
 
 macOS 下的 GUI 桌面应用（Antigravity、ChatGPT/Codex 桌面端、Cursor）拉起 stdio MCP 子进程时，默认往往只带极简 `PATH`（`/usr/bin:/bin`）：
-- 如果只写 `"command": "python3"`，GUI 应用容易找不到 Homebrew Python 或 `~/.local/bin/gemini-app-run`。
+- 如果只写 `"command": "python3"`，GUI 应用容易找不到 Homebrew Python 或 `~/.local/bin/geminidock`。
 - `setup-agent.sh` 会自动探测本机最优 `python3` 绝对路径并注入完整 macOS `PATH`（`/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin`）；同时 `mcp_server.py` 与 `gemini-app-run` 本身也原生兼容 macOS 系统自带 Python 3.9+。
 
 ---
@@ -39,6 +39,7 @@ macOS 下的 GUI 桌面应用（Antigravity、ChatGPT/Codex 桌面端、Cursor�
 ### 1. Antigravity
 
 - **MCP 配置文件**：`~/.gemini/config/mcp_config.json`（参考 [examples/antigravity-mcp.json](../examples/antigravity-mcp.json)）
+- **MCP 懒加载 Schema 自动同步**：若 `~/.gemini/antigravity/mcp` 存在，`setup-agent.sh` 与 `install.sh` 会自动将 `mcp_server.py` 的 6 个工具 Schema 导出到 `~/.gemini/antigravity/mcp/gemini-app/<toolName>.json`。
 - **Skill 目录**：`~/.agents/skills/gemini-app/SKILL.md`
   > [!IMPORTANT]
   > **切勿把 `gemini-app` Skill 放到 `~/.gemini/config/skills/`！**
@@ -50,7 +51,7 @@ macOS 下的 GUI 桌面应用（Antigravity、ChatGPT/Codex 桌面端、Cursor�
 
 - **MCP 配置文件**：`~/.codex/config.toml`（参考 [examples/codex-config.toml](../examples/codex-config.toml)）
 - **Skill 软链**：`~/.codex/skills/gemini-app` → `~/.agents/skills/gemini-app`
-- **全局规则**：自动将 [AGENTS-snippet.md](../AGENTS-snippet.md) 追加到 `~/.codex/AGENTS.md`（若不想修改可加 `--no-agents-md`）
+- **可选全局规则片段**：如需在 Codex 全局规则中补充派发约定，可手动将 [AGENTS-snippet.md](../AGENTS-snippet.md) 追加到 `~/.codex/AGENTS.md`。
 - **验证加载**：
   ```bash
   codex mcp list | grep gemini-app
@@ -80,7 +81,7 @@ macOS 下的 GUI 桌面应用（Antigravity、ChatGPT/Codex 桌面端、Cursor�
 
 ## 派活 Prompt 书写建议
 
-指挥主 Agent 把任务交给 Gemini App 时，尽量包含三要素（可直接复用 [examples/brief-template.md](../examples/brief-template.md)）：
-1. **明确项目绝对路径**（位于 Gemini 已连接父目录内，如 `/Users/<你>/projects/my-app`）；
+指挥主 Agent 把任务交给 Gemini App 时，优先把任务书落盘并通过 `brief_path`（追问用 `text_path`）传参，并包含三要素（可直接复用 [examples/brief-template.md](../examples/brief-template.md)）：
+1. **明确项目绝对路径**（位于 Gemini 已关联的顶层父目录内，如 `/Users/<你>/projects/my-app`）；
 2. **明确允许修改范围与禁止事项**；
-3. **给出本地验收命令**（如 `pytest` / `npm test`），要求把实测输出写入 `result.md` 并在末行写 `DONE`。
+3. **给出本地验收命令**（如 `pytest` / `npm test`），要求把实测输出写入 `result.md` 并在末行单独输出 `DONE`。

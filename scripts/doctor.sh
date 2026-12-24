@@ -12,7 +12,7 @@ fail() { FAIL=$((FAIL+1)); printf "  [FAIL] %s\n" "$1"; }
 info() { printf "  [INFO] %s\n" "$1"; }
 
 echo "================================================================"
-echo "  GeminiDock v2.0 环境体检 (doctor)"
+echo "  GeminiDock v2.1 环境体检 (doctor)"
 echo "================================================================"
 
 echo ""
@@ -65,15 +65,71 @@ if [[ -x "$INSTALL_DIR/gemini-app-run" ]]; then
   fi
 fi
 
-SMART_SEL="$(defaults read com.google.GeminiMacOS user1_enable_smart_model_selection 2>/dev/null || echo 'unset')"
-if [[ "$SMART_SEL" == "1" ]]; then
-  info "提示：检测到 Gemini App 开启了「自动选择模型」；建议在 Gemini App「设置 → 用量限额 → 高级设置」关闭，减少非限额期自动漂移。"
+ACTIVE_ALIAS=""
+if [[ -x "$INSTALL_DIR/gemini-ax-helper" ]]; then
+  set +e
+  ACTIVE_ALIAS="$("$INSTALL_DIR/gemini-ax-helper" check 2>/dev/null | python3 -c 'import json,sys
+try:
+    data = json.load(sys.stdin)
+    print(data.get("active_user_alias") or "")
+except Exception:
+    pass' 2>/dev/null)"
+  set -e
+fi
+
+SMART_KEY=""
+SMART_SEL="unset"
+if [[ -n "$ACTIVE_ALIAS" ]]; then
+  SMART_KEY="${ACTIVE_ALIAS}_enable_smart_model_selection"
+  SMART_SEL="$(defaults read com.google.GeminiMacOS "$SMART_KEY" 2>/dev/null || echo 'unset')"
 else
-  ok "Gemini App「自动选择模型」未干扰固定模型档位"
+  SMART_SCAN="$(python3 -c 'import re, subprocess
+p = subprocess.run(["defaults", "read", "com.google.GeminiMacOS"], capture_output=True, text=True)
+if p.returncode == 0:
+    matches = re.findall(r"[\x22\x27]?([A-Za-z0-9_]+_enable_smart_model_selection)[\x22\x27]?\s*=\s*([01])\s*;", p.stdout)
+    enabled = [k for k, v in matches if v == "1"]
+    if enabled:
+        print(f"{enabled[0]}=1")
+    elif matches:
+        print(f"{matches[0][0]}=0")' 2>/dev/null || true)"
+  if [[ -n "$SMART_SCAN" ]]; then
+    SMART_KEY="${SMART_SCAN%%=*}"
+    SMART_SEL="${SMART_SCAN##*=}"
+  fi
+fi
+
+if [[ "$SMART_SEL" == "1" ]]; then
+  info "提示：检测到 Gemini App 开启了「自动选择模型」(${SMART_KEY})；建议在 Gemini App「设置 → 用量限额 → 高级设置」关闭，减少非限额期自动漂移。"
+else
+  ok "Gemini App「自动选择模型」未干扰固定模型档位${ACTIVE_ALIAS:+ (${ACTIVE_ALIAS})}"
+fi
+
+if [[ -x "$INSTALL_DIR/gemini-ax-helper" ]]; then
+  set +e
+  PARENT_HINT="$("$INSTALL_DIR/gemini-ax-helper" check 2>/dev/null | python3 -c 'import json, os, re, sys
+try:
+    data = json.load(sys.stdin)
+    folders = [os.path.realpath(str(f)) for f in (data.get("connected_folders") or []) if f]
+    folder_set = set(folders)
+    date_re = re.compile(r"^20\d{2}-\d{2}-\d{2}$")
+    missing_parents = []
+    for f in folders:
+        if date_re.match(os.path.basename(f)):
+            parent = os.path.dirname(f)
+            if parent and parent not in folder_set and parent not in missing_parents:
+                missing_parents.append(parent)
+    if missing_parents:
+        print(missing_parents[0])
+except Exception:
+    pass' 2>/dev/null)"
+  set -e
+  if [[ -n "$PARENT_HINT" ]]; then
+    info "提示：检测到仅关联了按日期命名的子目录；建议在 Gemini.app「设置 → 任务」一次性关联顶层父目录 (${PARENT_HINT})，彻底避免新日期目录触发 exit 13。"
+  fi
 fi
 
 echo ""
-echo "4. MCP Server v2.0 握手与防套娃护栏"
+echo "4. MCP Server v2.1 握手与防套娃护栏"
 if [[ -f "$HOME/.agents/skills/gemini-app/SKILL.md" ]]; then
   ok "宿主 Skill 已同步 (~/.agents/skills/gemini-app/SKILL.md)"
 else
@@ -91,7 +147,7 @@ if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
   MCP_TEST="$(python3 - "$INSTALL_DIR/mcp_server.py" <<'PY' 2>&1
 import json, subprocess, sys
 reqs = [
-    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"doctor","version":"2.0"}}},
+    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"doctor","version":"2.1"}}},
     {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}},
 ]
 p = subprocess.run([sys.executable, sys.argv[1]], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True, timeout=10)
@@ -109,7 +165,7 @@ PY
   MCP_RC=$?
   set -e
   if [[ "$MCP_RC" -eq 0 ]]; then
-    ok "mcp_server.py v2.0 stdio 握手通过，6 工具就绪: ${MCP_TEST}"
+    ok "mcp_server.py v2.1 stdio 握手通过，6 工具就绪: ${MCP_TEST}"
   else
     fail "mcp_server.py 握手失败: ${MCP_TEST}"
   fi

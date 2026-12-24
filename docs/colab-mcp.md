@@ -1,6 +1,6 @@
 # Google Colab 无头 GPU 算力扩展指南（`google-colab-cli` + `colab-mcp`）
 
-[← 返回中文 README](../README.md) | [English README](../README.en.md)
+[← 返回中文 README](../README.md) | [English README](../README_EN.md)
 
 本扩展在同一套 MCP 服务（[colab_mcp_bridge.py](../colab_mcp_bridge.py)）中整合了 Google 官方的两个 Colab 工具，支持**无头 GPU 模式（默认推荐）**与**浏览器 Notebook 模式（可选保留）**：
 

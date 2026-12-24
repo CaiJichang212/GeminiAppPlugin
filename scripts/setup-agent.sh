@@ -3,22 +3,26 @@ set -euo pipefail
 
 AGENT=""
 DRY_RUN=0
-NO_AGENTS_MD=0
 INSTALL_DIR="${GEMINIDOCK_DIR:-${GEMINI_APP_KIT_DIR:-$HOME/.local/share/geminidock}}"
 
 usage() {
   cat <<'EOF'
 用法 / Usage: bash scripts/setup-agent.sh --agent <target> [OPTIONS]
 
-一键把 GeminiDock v2.0 的 MCP 服务、Skill 与规则片段幂等接入宿主 AI Agent（修改前自动备份 .bak）。
+一键把 GeminiDock v2.1 的 6 工具 MCP 服务与 Skill 幂等接入宿主 AI Agent（修改前自动备份 .bak）。
 严格防套娃：绝不将 gemini-app Skill 写入 ~/.gemini/config/skills/。
 
 目标 / Targets (--agent):
-  antigravity   接入 Antigravity（~/.gemini/config/mcp_config.json + ~/.agents/skills/gemini-app）
-  codex         接入 Codex CLI / ChatGPT 桌面端（~/.codex/config.toml + ~/.codex/skills/gemini-app + AGENTS.md）
+  antigravity   接入 Antigravity（~/.gemini/config/mcp_config.json + MCP Schema + ~/.agents/skills/gemini-app）
+  codex         接入 Codex CLI / ChatGPT 桌面端（~/.codex/config.toml + ~/.codex/skills/gemini-app）
   claude        接入 Claude Code（~/.claude/skills/gemini-app + claude mcp add）
   cursor        接入 Cursor（~/.cursor/mcp.json）
   all           自动检测本机已安装的宿主并一次性全部接入
+
+选项 / Options:
+  --dry-run        仅演练并打印将执行的操作
+  --prefix <dir>   自定义安装目录（默认 ~/.local/share/geminidock）
+  -h, --help       显示帮助
 EOF
 }
 
@@ -28,7 +32,6 @@ while [[ $# -gt 0 ]]; do
       if [[ $# -lt 2 ]]; then echo "错误：--agent 需要指定目标" >&2; exit 2; fi
       AGENT="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
-    --no-agents-md) NO_AGENTS_MD=1; shift ;;
     --prefix)
       if [[ $# -lt 2 ]]; then echo "错误：--prefix 需要指定目录" >&2; exit 2; fi
       INSTALL_DIR="$2"; shift 2 ;;
@@ -45,11 +48,9 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
   MCP_SERVER_PATH="$INSTALL_DIR/mcp_server.py"
   SKILL_SRC="$INSTALL_DIR/skills/gemini-app"
-  SNIPPET_SRC="$INSTALL_DIR/AGENTS-snippet.md"
 else
   MCP_SERVER_PATH="$REPO_DIR/mcp_server.py"
   SKILL_SRC="$REPO_DIR/skills/gemini-app"
-  SNIPPET_SRC="$REPO_DIR/AGENTS-snippet.md"
 fi
 
 resolve_python3() {
@@ -76,11 +77,49 @@ install_shared_skill() {
   echo "✓ 已安装通用 Skill: $dest/SKILL.md"
 }
 
+sync_antigravity_mcp_schemas() {
+  local mcp_root="$HOME/.gemini/antigravity/mcp"
+  local schema_dir="$mcp_root/gemini-app"
+  if [[ ! -d "$schema_dir" && ! -d "$mcp_root" ]]; then
+    return
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 将从 $MCP_SERVER_PATH 导出 6 个 MCP Schema JSON 到 $schema_dir"
+    return
+  fi
+  mkdir -p "$schema_dir"
+  "$PYTHON_BIN" - "$MCP_SERVER_PATH" "$schema_dir" <<'PY'
+import importlib.util, json, sys
+from pathlib import Path
+
+srv_path = Path(sys.argv[1])
+out_dir = Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("geminidock_mcp_server", srv_path)
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"无法加载 {srv_path}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+tools = getattr(mod, "TOOLS", [])
+for t in tools:
+    payload = {
+        "name": t["name"],
+        "description": t["description"],
+        "parameters": t["inputSchema"],
+    }
+    (out_dir / f"{t['name']}.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+PY
+  echo "✓ 已同步 Antigravity MCP 工具 Schema: ${schema_dir}"
+}
+
 setup_antigravity() {
   install_shared_skill
   local cfg="$HOME/.gemini/config/mcp_config.json"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] 将更新 $cfg -> mcpServers.gemini-app"
+    sync_antigravity_mcp_schemas
     return
   fi
   mkdir -p "$(dirname "$cfg")"
@@ -103,6 +142,7 @@ servers["gemini-app"] = {
 cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
   echo "✓ 已写入 Antigravity MCP: ${cfg}"
+  sync_antigravity_mcp_schemas
 }
 
 setup_codex() {
@@ -195,4 +235,4 @@ case "$AGENT" in
     ;;
   *) echo "错误：不支持的 --agent 值 '$AGENT'" >&2; exit 2 ;;
 esac
-echo "=== 宿主接入完成 ==="
+echo "=== GeminiDock v2.1 宿主接入完成 ==="

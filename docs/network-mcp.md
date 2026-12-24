@@ -1,6 +1,6 @@
 # 联网能力与宿主机命令指南（`desktop-commander` MCP 网关）
 
-[← 返回中文 README](../README.md) | [English README](../README.en.md)
+[← 返回中文 README](../README.md) | [English README](../README_EN.md)
 
 本文说明 `/Applications/Gemini.app` 的联网现状，以及如何通过 `setup-mcp.sh` 部署常驻宿主机回环网关 `desktop-commander`。
 

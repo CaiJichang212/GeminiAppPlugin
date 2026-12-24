@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 """
-gemini-app-run (geminidock v2.0):
+gemini-app-run (geminidock v2.1):
 把本机 /Applications/Gemini.app 任务模式封装为单任务严格隔离、真后台、内核事件唤醒的 CLI 调度引擎。
 
-核心升级 (v2.0):
-  - 单任务单新建会话（彻底废除跨任务复用池与侧栏 15 条盲扫，跨项目追问退出码 22 拒绝）
-  - 双锁拆分（state_file.lock <5ms + ui_ax.lock ~3s）+ 默认 4 路 FIFO 并发队列
-  - macOS 原生 select.kqueue (EVFILT_VNODE) 毫秒级完工唤醒与队列槽位接棒
+核心升级 (v2.1):
+  - 单任务单新建会话（彻底废除跨任务复用池与侧栏盲扫，跨项目追问 exit 22、重复活跃派发 exit 23、配额耗尽 exit 20、排队超时 exit 21）
+  - 沙箱安全 ctypes sysctl 防僵尸判活 + 双账本死任务同步收敛
+  - 双锁拆分（state_file.lock <5ms + ui_ax.lock ~3s）+ 默认 4 路 FIFO 并发队列与动态队列超时
+  - macOS 原生 select.kqueue (EVFILT_VNODE) TOCTOU 免疫毫秒级完工唤醒与队列槽位接棒
   - CFPreferences 精确目录无感书签注册 + auto_bookmarks.json LRU(20) 滚动清理
   - 智能双档模型路由（Carbon / Neon）+ 额度限流无缝降级 Helium（氦）
-  - [项目短名] 任务摘要 智能命名 + 锁外独立后台异步改名（0ms 起飞阻塞）
-  - 30s 全局单例 dismiss-backup + OUT_OF_QUOTA 熔断 + show / cancel / prune-history
+  - [项目短名] 任务摘要 首行双保险 + 锁内原子改名 + 角落常驻与全局批量巡检
+  - 30s 全局单例 dismiss-backup + OUT_OF_QUOTA 熔断 + 空闲守护 _idle-housekeep + show / cancel / prune-history
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import datetime
+import errno
 import fcntl
+import hashlib
 import itertools
 import json
 import os
@@ -29,6 +33,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -37,15 +42,29 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_LIBC = None
 try:
-    from run_status import read_json
+    _LIBC = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    _LIBC.sysctl.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    _LIBC.sysctl.restype = ctypes.c_int
 except Exception:
-    def read_json(path: Path) -> dict:
-        try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+    _LIBC = None
 
 HELPER_SRC = SCRIPT_DIR / "ax_helper.swift"
 HELPER_BIN = Path(os.environ.get("GEMINI_APP_RUN_HELPER_BIN", str(SCRIPT_DIR / "gemini-ax-helper")))
@@ -60,20 +79,27 @@ HELPER_METRICS_FILE = STATE_DIR / "helper_metrics.jsonl"
 TASK_REGISTRY_FILE = STATE_DIR / "task_registry.json"
 AUTO_BOOKMARKS_FILE = STATE_DIR / "auto_bookmarks.json"
 LAST_BACKUP_CHECK_FILE = STATE_DIR / "last_backup_check.ts"
+LAST_ACTIVITY_FILE = STATE_DIR / "last_activity.ts"
+IDLE_HOUSEKEEP_LOCK_FILE = STATE_DIR / "idle_housekeep.lock"
+IDLE_HOUSEKEEP_STATUS_FILE = STATE_DIR / "idle_housekeep_status.json"
 ALERTS_FILE = STATE_DIR / "alerts.jsonl"
 
-# v2.0 常量配置
+# v2.1 常量配置
 DEFAULT_MAX_CONCURRENT_TASKS = 4
 DEFAULT_MAX_AUTO_BOOKMARKS = 20
 DEFAULT_HISTORY_WARN_THRESHOLD = 150
+DEFAULT_PRUNE_KEEP = 40
 DEFAULT_TIMEOUT_MIN = 15.0
 DEFAULT_POLL_SEC = 15.0
 DONE_RECHECK_DELAY_SEC = 0.15
 GLOBAL_BACKUP_CHECK_INTERVAL_SEC = 30.0
 CONTINUE_CHECK_INTERVAL_SEC = 60.0
+FIRST_WINDOW_CHECK_DURATION_SEC = 60.0
+FIRST_WINDOW_CHECK_INTERVAL_SEC = 12.0
 SMART_SKIP_ACTIVE_WINDOW_SEC = 30.0
 MAX_CONTINUE_COUNT = 2
 MAX_TOTAL_CONTINUE_COUNT = 12
+MAX_CONTINUE_ERROR_RETRIES = 2
 NEEDS_ATTENTION_FAIL_SEC = 300.0
 CONV_LOST_THRESHOLD_SEC = 600.0
 EXTEND_ACTIVE_WINDOW_SEC = 600.0
@@ -89,7 +115,7 @@ ALIVE_FILENAME = ".alive"
 
 PRIORITY_HIGH = 0    # stop-conv / conv-status / dismiss-backup
 PRIORITY_NORMAL = 1  # create-and-dispatch / followup / continue-conv
-PRIORITY_LOW = 2     # async _bg-rename / prune-history
+PRIORITY_LOW = 2     # prune-history / idle-housekeep / rename-conv
 
 LOCK_QUEUE_POLL_SEC = 0.03
 LOCK_TICKET_GRACE_SEC = 0.5
@@ -98,25 +124,31 @@ STOP_LOCK_WAIT_SEC = 45.0
 
 # 退出码约定
 # 0   - 成功 (result.md 末行 DONE)
-# 2   - 参数或文件错误
+# 2   - 参数、文件或已废弃命令错误
 # 10  - 缺少 macOS 辅助功能权限
 # 11  - Gemini.app 未安装或无法打开主窗口
 # 12  - 无法新建任务或切换到任务模式
 # 13  - 连接项目文件夹失败（或目标目录不在已连接根内且未热加载）
-# 14  - 写入提示词、发送或 UI 操作失败
+# 14  - 写入提示词、发送或 UI 操作失败（含 maybe_sent）
 # 15  - 辅助程序编译/执行异常
 # 16  - 对话提前停止，续跑达上限仍未写 DONE
 # 17  - 对话停在「需要注意」(等人确认)超时
 # 18  - 追问目标会话不存在/仍在运行/不可用
 # 19  - 对话持续失联
+# 20  - 生图/模型配额耗尽熔断 (EXIT_CODE_QUOTA_EXHAUSTED)
+# 21  - 等待并发队列槽位超时 (EXIT_CODE_QUEUE_TIMEOUT)
 # 22  - 跨项目追问被拒绝 (EXIT_CODE_CROSS_PROJECT_DENIED)
+# 23  - 同目录同任务书活跃去重拒绝 (EXIT_CODE_DUPLICATE_ACTIVE)
 # 124 - 总超时
 # 130 - 收到 SIGINT/SIGTERM 优雅中断
 EXIT_CODE_CONTINUE_EXHAUSTED = 16
 EXIT_CODE_NEEDS_ATTENTION = 17
 EXIT_CODE_CONV_UNHEALTHY = 18
 EXIT_CODE_CONV_LOST = 19
+EXIT_CODE_QUOTA_EXHAUSTED = 20
+EXIT_CODE_QUEUE_TIMEOUT = 21
 EXIT_CODE_CROSS_PROJECT_DENIED = 22
+EXIT_CODE_DUPLICATE_ACTIVE = 23
 
 _TICKET_SEQ = itertools.count(1)
 _LOCK_TLS = threading.local()
@@ -210,6 +242,16 @@ def get_dispatch_timeout_sec() -> float:
     return DISPATCH_TIMEOUT_SEC
 
 
+def get_queue_timeout_override_sec() -> float | None:
+    raw = os.environ.get("GEMINI_APP_RUN_QUEUE_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.2, float(raw))
+        except ValueError:
+            pass
+    return None
+
+
 def get_backup_check_interval_sec() -> float:
     raw = os.environ.get("GEMINI_APP_RUN_BACKUP_CHECK_SEC", "").strip()
     if raw:
@@ -270,9 +312,7 @@ def get_extend_step_sec() -> float:
     return EXTEND_STEP_SEC
 
 
-def pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
+def _pid_alive_os_kill(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
@@ -280,21 +320,39 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OSError:
+        return False
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if _LIBC is not None:
+        try:
+            mib = (ctypes.c_int * 4)(1, 14, 1, int(pid))
+            buf = ctypes.create_string_buffer(648)
+            sz = ctypes.c_size_t(648)
+            ctypes.set_errno(0)
+            rc = _LIBC.sysctl(mib, 4, buf, ctypes.byref(sz), None, 0)
+            if rc == 0:
+                if sz.value == 0:
+                    return False
+                if sz.value > 36 and buf.raw[36] == 5:  # SZOMB
+                    return False
+                return True
+            err = ctypes.get_errno()
+            if err == errno.ESRCH:
+                return False
+            if err == errno.EPERM:
+                return True
+            return _pid_alive_os_kill(pid)
+        except Exception:
+            return _pid_alive_os_kill(pid)
+    return _pid_alive_os_kill(pid)
 
 
 def pid_alive_non_zombie(pid: int) -> bool:
-    if not pid_alive(pid):
-        return False
-    try:
-        res = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=2)
-        if res.returncode != 0:
-            return False
-        stat_str = (res.stdout or "").strip()
-        if not stat_str or stat_str.startswith("Z"):
-            return False
-        return True
-    except Exception:
-        return pid_alive(pid)
+    return pid_alive(pid)
 
 
 def fmt_duration(sec: float) -> str:
@@ -545,15 +603,57 @@ def pulse_slot_event() -> None:
         pass
 
 
+def touch_last_activity(ts: float | None = None) -> None:
+    try:
+        ensure_state_dirs()
+        now_val = time.time() if ts is None else float(ts)
+        LAST_ACTIVITY_FILE.write_text(f"{now_val:.3f}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _sync_task_files_for_id(tid: str, entry: dict, *, pid: int = 0) -> None:
+    if not TASKS_DIR.is_dir() or not tid:
+        return
+    seen: set[Path] = set()
+    candidates: list[Path] = []
+    if pid > 0:
+        direct = TASKS_DIR / f"{tid}-{pid}.json"
+        if direct.is_file():
+            candidates.append(direct)
+            seen.add(direct)
+    exact = TASKS_DIR / f"{tid}.json"
+    if exact.is_file() and exact not in seen:
+        candidates.append(exact)
+        seen.add(exact)
+    for sf in TASKS_DIR.glob(f"{tid}-*.json"):
+        if sf not in seen:
+            candidates.append(sf)
+            seen.add(sf)
+    for sf in candidates:
+        st = read_json(sf)
+        file_tid = str(st.get("task_id") or "")
+        is_direct = pid > 0 and sf == (TASKS_DIR / f"{tid}-{pid}.json")
+        if file_tid == tid or (is_direct and not file_tid):
+            st.update(entry)
+            try:
+                atomic_write_json(sf, st)
+            except OSError:
+                pass
+
+
 def reap_dead_registry_tasks_unlocked(reg: dict) -> bool:
     changed = False
     tasks = reg.get("tasks") or {}
+    my_pid = os.getpid()
     for tid, entry in tasks.items():
         if not isinstance(entry, dict):
             continue
         st = str(entry.get("state") or "")
-        if st in ("queued", "dispatching", "running"):
+        if st in ("initializing", "queued", "dispatching", "running"):
             pid = int(entry.get("pid") or 0)
+            if st == "initializing" and pid == my_pid:
+                continue
             if not pid_alive(pid):
                 entry["state"] = "exited"
                 entry["status"] = "exited"
@@ -563,6 +663,7 @@ def reap_dead_registry_tasks_unlocked(reg: dict) -> bool:
                     entry["error"] = "进程已退出"
                 if not entry.get("finished_at"):
                     entry["finished_at"] = now_iso()
+                _sync_task_files_for_id(tid, entry, pid=pid)
                 changed = True
     return changed
 
@@ -588,6 +689,7 @@ def sync_task_record(task_id: str, state_file: Path | None, patch: dict) -> dict
                 merged = read_json(state_file)
             merged.update(entry)
             atomic_write_json(state_file, merged)
+        touch_last_activity()
         return dict(entry)
 
 
@@ -596,12 +698,20 @@ def acquire_concurrency_slot(
     pid: int,
     queued_at: float,
     state_file: Path,
-    timeout_sec: float,
+    timeout_sec: float | None = None,
 ) -> bool:
     """FIFO 4 路并发槽位获取：超限时进入 queued 并通过 select.kqueue(EVFILT_VNODE) 零轮询等待释放。"""
     ensure_state_dirs()
     max_conc = get_max_concurrent_tasks()
-    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    env_override = get_queue_timeout_override_sec()
+    fixed_timeout: float | None = None
+    if env_override is not None:
+        fixed_timeout = env_override
+    elif timeout_sec is not None:
+        fixed_timeout = max(0.2, float(timeout_sec))
+
+    start_mono = time.monotonic()
+    max_seen_pos = 1
 
     kq = select.kqueue()
     dir_fd = os.open(str(SLOTS_DIR), os.O_RDONLY)
@@ -639,6 +749,7 @@ def acquire_concurrency_slot(
                     if item.get("task_id") == task_id:
                         my_pos = idx
                         break
+                max_seen_pos = max(max_seen_pos, my_pos)
 
                 entry = tasks.setdefault(task_id, {"task_id": task_id, "root_task_id": task_id})
                 is_head = (not queued_list) or (queued_list[0].get("task_id") == task_id)
@@ -652,21 +763,26 @@ def acquire_concurrency_slot(
                     merged = read_json(state_file) if state_file.is_file() else {}
                     merged.update(entry)
                     atomic_write_json(state_file, merged)
+                    touch_last_activity()
                     if active_cnt + 1 < max_conc:
                         pulse_slot_event()
                     return True
 
+                prev_state = str(entry.get("state") or "")
+                prev_pos = int(entry.get("queue_position") or 0)
+                prev_governor = bool(entry.get("queued_in_governor", False))
                 entry["state"] = "queued"
                 entry["status"] = "queued"
                 entry["queue_position"] = my_pos
                 entry["queued_in_governor"] = True
-                if reaped or True:
+                if reaped or not (prev_state == "queued" and prev_pos == my_pos and prev_governor is True):
                     save_task_registry_unlocked(reg)
                     merged = read_json(state_file) if state_file.is_file() else {}
                     merged.update(entry)
                     atomic_write_json(state_file, merged)
 
-            rem = deadline - time.monotonic()
+            eff_timeout = fixed_timeout if fixed_timeout is not None else max(900.0, max_seen_pos * 450.0)
+            rem = (start_mono + eff_timeout) - time.monotonic()
             if rem <= 0:
                 return False
             # 最多阻塞 0.5s 用于兜底死进程回收；正常释放由 pulse_slot_event 在 <5ms 唤醒
@@ -859,9 +975,8 @@ def resolve_target_model(explicit_model: str = "", task_type: str = "", brief_te
 
 def extract_project_short_name(project_dir: str, max_len: int = 10) -> str:
     base = Path(project_dir).name.strip()
-    m = re.search(r"如何把(.+?)(?:拍得|拍成|做成)", base)
-    short = m.group(1).strip() if m else base
-    short = re.sub(r"[？?！!。，,\s]+$", "", short)
+    short = re.sub(r"^[？?！!。，,、；;：:\s\[\]()（）【】\-_]+", "", base)
+    short = re.sub(r"[？?！!。，,、；;：:\s\[\]()（）【】\-_]+$", "", short)
     return short[:max_len] or "项目"
 
 
@@ -917,8 +1032,16 @@ def ensure_helper_binary() -> Path:
         eprint(f"正在为 {platform.machine()} 编译 gemini-ax-helper ...")
         tmp_bin = HELPER_BIN.with_name(f".gemini-ax-helper.tmp.{os.getpid()}")
         try:
+            swift_cache = str(Path(tempfile.gettempdir()) / "geminidock_swift_cache")
             res = subprocess.run(
-                [swiftc, "-O", "-framework", "Cocoa", "-framework", "ApplicationServices", str(HELPER_SRC), "-o", str(tmp_bin)],
+                [
+                    swiftc, "-O",
+                    "-module-cache-path", swift_cache,
+                    "-framework", "Cocoa",
+                    "-framework", "ApplicationServices",
+                    str(HELPER_SRC),
+                    "-o", str(tmp_bin),
+                ],
                 capture_output=True,
                 text=True,
             )
@@ -992,7 +1115,7 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
 
 # MARK: - Task Files, Prompts & kqueue Event Completion Engine
 
-def create_task_dir(project_dir: Path) -> tuple[str, Path]:
+def create_task_dir(project_dir: Path, *, brief_sha256: str = "") -> tuple[str, Path]:
     """在 state_file.lock 保护下分配全局唯一 task_id（跨不同项目同秒并发零冲突）并原子创建目录。"""
     base = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     task_root = project_dir / ".gemini-task"
@@ -1008,7 +1131,7 @@ def create_task_dir(project_dir: Path) -> tuple[str, Path]:
                 try:
                     task_dir.mkdir(parents=False, exist_ok=False)
                     # 立即占位防止同秒其他进程冲突
-                    tasks[candidate] = {
+                    placeholder = {
                         "task_id": candidate,
                         "root_task_id": candidate,
                         "project_dir": str(project_dir),
@@ -1017,6 +1140,9 @@ def create_task_dir(project_dir: Path) -> tuple[str, Path]:
                         "pid": os.getpid(),
                         "created_at": now_iso(),
                     }
+                    if brief_sha256:
+                        placeholder["brief_sha256"] = brief_sha256
+                    tasks[candidate] = placeholder
                     save_task_registry_unlocked(reg)
                     return candidate, task_dir
                 except FileExistsError:
@@ -1025,22 +1151,29 @@ def create_task_dir(project_dir: Path) -> tuple[str, Path]:
             idx += 1
 
 
-def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
+def build_prompt(project_dir: Path, mount_dir: str, task_id: str, conv_title: str = "") -> str:
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
-    if mount_canon == proj_canon:
-        return (
-            f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}，仅在该目录内读写），"
-            f"分批写同目录 .gemini-task/{task_id}/result.md，每做完一项追加，全部做完最后一行单独写 DONE；"
-            f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
-        )
-    rel_dir = os.path.relpath(proj_canon, mount_canon)
-    rel_task = f"{rel_dir}/.gemini-task/{task_id}"
-    return (
-        f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），严格仅在该子目录内读写，禁止触碰同级其他项目目录。"
-        f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
-        f"每做完一项追加，全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+    header = f"【{conv_title.strip()}】\n" if (conv_title or "").strip() else ""
+    contract = (
+        "仅交付 brief.md 要求项，不擅自加码额外审批、检查或无关重构；"
+        "result.md 仅保留精炼摘要、产出路径与实证结果，全部做完最后一行单独写 DONE（未全部完成不要写 DONE）。"
     )
+    if mount_canon == proj_canon:
+        body = (
+            f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}，仅在该目录内读写），"
+            f"分批写同目录 .gemini-task/{task_id}/result.md，每做完一项追加，回合要结束前先写当前进度。"
+            f"{contract}"
+        )
+    else:
+        rel_dir = os.path.relpath(proj_canon, mount_canon)
+        rel_task = f"{rel_dir}/.gemini-task/{task_id}"
+        body = (
+            f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），严格仅在该子目录内读写，禁止触碰同级其他项目目录。"
+            f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，每做完一项追加，回合要结束前先写当前进度。"
+            f"{contract}"
+        )
+    return header + body
 
 
 def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
@@ -1121,6 +1254,47 @@ def latest_task_dir_mtime(task_dir: Path) -> float:
     return latest
 
 
+_SKIP_SCAN_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", ".gemini-task"})
+
+
+def latest_workspace_mtime(project_dir: Path, task_dir: Path, max_entries: int = 200) -> float:
+    """检查任务目录 + 项目根目录及 1 层产出子目录 mtime（跳过 .git/node_modules/.venv/__pycache__，上限 200 项）。"""
+    latest = latest_task_dir_mtime(task_dir)
+    scanned = 0
+    try:
+        latest = max(latest, project_dir.stat().st_mtime)
+        with os.scandir(project_dir) as it:
+            for entry in it:
+                if scanned >= max_entries:
+                    break
+                if entry.name in _SKIP_SCAN_DIRS or entry.name == ALIVE_FILENAME:
+                    continue
+                scanned += 1
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    latest = max(latest, st.st_mtime)
+                except OSError:
+                    continue
+                if entry.is_dir(follow_symlinks=False) and scanned < max_entries:
+                    try:
+                        with os.scandir(entry.path) as sub_it:
+                            for sub in sub_it:
+                                if scanned >= max_entries:
+                                    break
+                                if sub.name in _SKIP_SCAN_DIRS or sub.name == ALIVE_FILENAME:
+                                    continue
+                                scanned += 1
+                                try:
+                                    latest = max(latest, sub.stat(follow_symlinks=False).st_mtime)
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+    return latest
+
+
 def wait_for_result_done_kqueue(task_dir: Path, result_path: Path, timeout_sec: float) -> tuple[bool, str]:
     """macOS 原生内核 kqueue(EVFILT_VNODE) 监听任务目录与 result.md 写入，零轮询 <10ms 唤醒。"""
     kq = select.kqueue()
@@ -1162,13 +1336,18 @@ def wait_for_result_done_kqueue(task_dir: Path, result_path: Path, timeout_sec: 
                             fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_RENAME | select.KQ_NOTE_ATTRIB,
                         )
                         kq.control([ev_file], 0, 0)
+                        # 修复 kqueue TOCTOU：绑定新 file_fd 后立即复检 DONE
+                        done, detail = check_result_done(result_path)
+                        if done:
+                            return True, detail
                     except OSError:
                         file_fd = None
                         file_ino = None
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return False, detail
-            kq.control(None, 4, rem)
+            step = min(rem, 1.0)
+            kq.control(None, 4, step)
     finally:
         if file_fd is not None:
             try:
@@ -1205,28 +1384,161 @@ def try_dismiss_backup_global_singleton() -> tuple[bool, dict]:
     return (code == 0 and bool(data.get("backup_skipped"))), data
 
 
-def try_check_conv_status(conv_id: str, *, allow_tool: bool = False) -> tuple[bool, dict]:
+def collect_known_conv_ids() -> list[str]:
+    """从 task_registry.json 收集全部已知非空 conv_id，用于 create-and-dispatch 排除列表。"""
+    with state_lock():
+        reg = load_task_registry_unlocked()
+        seen: list[str] = []
+        seen_set: set[str] = set()
+        for entry in (reg.get("tasks") or {}).values():
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("conv_id") or "").strip()
+            if cid and cid not in seen_set:
+                seen_set.add(cid)
+                seen.append(cid)
+        return seen
+
+
+def collect_active_watch_convs() -> list[str]:
+    """收集全局存活在跑任务的 conv_id 列表，供 conv-status 批量巡检确认卡。"""
+    with state_lock():
+        reg = load_task_registry_unlocked()
+        convs: list[str] = []
+        seen: set[str] = set()
+        for entry in (reg.get("tasks") or {}).values():
+            if not isinstance(entry, dict):
+                continue
+            st = str(entry.get("state") or "")
+            pid = int(entry.get("pid") or 0)
+            cid = str(entry.get("conv_id") or "").strip()
+            if cid and cid not in seen and st in ("dispatching", "running") and pid_alive(pid):
+                seen.add(cid)
+                convs.append(cid)
+        return convs
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    return default
+
+
+def record_batch_tool_allowed(batch_allowed: dict) -> None:
+    """把 conv-status 返回的 batch_allowed 同步回写到涉及任务（含兄弟任务）的注册表与状态文件。"""
+    if not isinstance(batch_allowed, dict) or not batch_allowed:
+        return
+    ts_iso = now_iso()
+    with state_lock():
+        reg = load_task_registry_unlocked()
+        tasks = reg.get("tasks") or {}
+        changed = False
+        for tid, entry in tasks.items():
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("conv_id") or "").strip()
+            if not cid or cid not in batch_allowed:
+                continue
+            val = batch_allowed.get(cid)
+            if not val:
+                continue
+            st = str(entry.get("state") or "")
+            if st not in ("dispatching", "running"):
+                continue
+            inc = int(val) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else 1
+            entry["tool_allowed_count"] = int(entry.get("tool_allowed_count") or 0) + inc
+            entry["last_tool_allowed"] = str(val) if isinstance(val, str) and val.strip() else ts_iso
+            entry["app_state"] = "working"
+            pid = int(entry.get("pid") or 0)
+            _sync_task_files_for_id(tid, entry, pid=pid)
+            changed = True
+        if changed:
+            save_task_registry_unlocked(reg)
+            touch_last_activity()
+
+
+def increment_task_tool_allowed(task_id: str, state_file: Path | None, label: str = "") -> int:
+    """在 state_file.lock 内原子累加指定任务的 tool_allowed_count，避免与兄弟任务批量巡检写冲突。"""
+    ts_iso = now_iso()
+    with state_lock():
+        reg = load_task_registry_unlocked()
+        tasks = reg.setdefault("tasks", {})
+        entry = tasks.get(task_id)
+        if not isinstance(entry, dict):
+            entry = {"task_id": task_id, "root_task_id": task_id}
+            tasks[task_id] = entry
+        new_cnt = int(entry.get("tool_allowed_count") or 0) + 1
+        entry["tool_allowed_count"] = new_cnt
+        entry["last_tool_allowed"] = label.strip() if label and label.strip() else ts_iso
+        entry["app_state"] = "working"
+        save_task_registry_unlocked(reg)
+        if state_file is not None:
+            merged = read_json(state_file) if state_file.is_file() else {}
+            merged.update(entry)
+            atomic_write_json(state_file, merged)
+        touch_last_activity()
+        return new_cnt
+
+
+def try_check_conv_status(
+    conv_id: str,
+    *,
+    allow_tool: bool = False,
+    watch_convs: list[str] | None = None,
+    keep_corner_active: bool = True,
+) -> tuple[bool, dict]:
     with ui_ax_lock("conv-status", PRIORITY_HIGH, wait_sec=STATUS_LOCK_WAIT_SEC) as locked:
         if not locked:
             return False, {"ok": True, "lock_busy": True}
-        argv = ["conv-status", "--conv-id", conv_id]
+        argv = ["conv-status", "--conv-id", conv_id, "--top-only"]
         if allow_tool:
             argv.append("--allow-tool-confirmation")
+        if keep_corner_active:
+            argv.append("--keep-corner-active")
+        if watch_convs:
+            clean = [c.strip() for c in watch_convs if isinstance(c, str) and c.strip()]
+            if clean:
+                argv.extend(["--watch-convs", ",".join(dict.fromkeys(clean))])
         code, data = run_helper_json(argv)
     return (code == 0 and bool(data.get("ok"))), data
 
 
-def stop_active_conversation(conv_id: str) -> bool:
+def stop_active_conversation(conv_id: str, *, keep_corner_active: bool = True) -> bool:
     if not conv_id:
         return False
+    argv = ["stop-conv", "--conv-id", conv_id]
+    if keep_corner_active:
+        argv.append("--keep-corner-active")
     with ui_ax_lock("stop-conv", PRIORITY_HIGH, wait_sec=STOP_LOCK_WAIT_SEC) as locked:
         if not locked:
             return False
-        code, data = run_helper_json(["stop-conv", "--conv-id", conv_id], timeout_sec=STOP_HELPER_TIMEOUT_SEC)
+        code, data = run_helper_json(argv, timeout_sec=STOP_HELPER_TIMEOUT_SEC)
     return code == 0 and bool(data.get("stopped"))
 
 
-def continue_conv_locked(conv_id: str, project_dir: Path, mount_dir: str, prompt: str, model: str = "") -> tuple[int, dict]:
+def continue_conv_locked(
+    conv_id: str,
+    project_dir: Path,
+    mount_dir: str,
+    prompt: str,
+    model: str = "",
+    *,
+    keep_corner_active: bool = True,
+) -> tuple[int, dict]:
     argv = [
         "continue-conv",
         "--conv-id", conv_id,
@@ -1235,26 +1547,44 @@ def continue_conv_locked(conv_id: str, project_dir: Path, mount_dir: str, prompt
         "--prompt", prompt,
         "--skip-post-wait",
     ]
+    if keep_corner_active:
+        argv.append("--keep-corner-active")
     if model:
         argv += ["--model", model]
     with ui_ax_lock("continue-conv", PRIORITY_NORMAL):
         return run_helper_json(argv)
 
 
-def spawn_async_bg_rename(task_id: str, conv_id: str, title: str, state_file: Path) -> None:
-    """发词起飞后移出主派发锁，独立后台异步重命名（0ms 起飞阻塞）。"""
-    if not conv_id or not title:
+def count_live_active_tasks() -> int:
+    """统计全局存活活跃任务数（initializing / queued / dispatching / running）。"""
+    if not STATE_DIR.is_dir():
+        return 0
+    with state_lock():
+        reg = load_task_registry_unlocked()
+        if reap_dead_registry_tasks_unlocked(reg):
+            save_task_registry_unlocked(reg)
+        tasks = reg.get("tasks") or {}
+        cnt = 0
+        for entry in tasks.values():
+            if not isinstance(entry, dict):
+                continue
+            st = str(entry.get("state") or "")
+            pid = int(entry.get("pid") or 0)
+            if st in ("initializing", "queued", "dispatching", "running") and pid_alive(pid):
+                cnt += 1
+        return cnt
+
+
+def maybe_spawn_idle_housekeep() -> None:
+    """当全局活跃任务归零时，后台拉起单例防抖空闲守护 _idle-housekeep。"""
+    if os.environ.get("GEMINI_APP_DISABLE_IDLE_HOUSEKEEP") == "1":
         return
-    if os.environ.get("GEMINI_APP_DISABLE_ASYNC_RENAME") == "1":
+    if count_live_active_tasks() != 0:
         return
     cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
-        "_bg-rename",
-        "--task-id", task_id,
-        "--conv-id", conv_id,
-        "--title", title,
-        "--state-file", str(state_file),
+        "_idle-housekeep",
     ]
     try:
         subprocess.Popen(
@@ -1269,47 +1599,197 @@ def spawn_async_bg_rename(task_id: str, conv_id: str, title: str, state_file: Pa
         pass
 
 
-def cmd_bg_rename(args) -> int:
-    delay = float(os.environ.get("GEMINI_APP_RENAME_DELAY_SEC", "1.5"))
-    retry_delay = float(os.environ.get("GEMINI_APP_RENAME_RETRY_DELAY_SEC", "3.0"))
-    conv_id = (args.conv_id or "").strip()
-    title = (args.title or "").strip()[:MAX_CONV_TITLE_CHARS]
-    task_id = (args.task_id or "").strip()
-    state_file = Path(args.state_file) if getattr(args, "state_file", None) else None
-    if not conv_id or not title:
+def _read_last_activity_ts(default_ts: float) -> float:
+    try:
+        if LAST_ACTIVITY_FILE.is_file():
+            val = float(LAST_ACTIVITY_FILE.read_text(encoding="utf-8").strip() or "0")
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return default_ts
+
+
+def cmd_idle_housekeep(args) -> int:
+    """单例防抖空闲守护：等待无活跃满 delay_sec 后自动清理超限已完成自动化会话并 hide-if-idle。"""
+    if not STATE_DIR.is_dir():
         return 0
-    if delay > 0:
-        time.sleep(delay)
+    ensure_state_dirs()
+    delay_sec = max(0.0, float(getattr(args, "delay_sec", 30.0)))
+    keep = max(0, int(getattr(args, "keep", DEFAULT_PRUNE_KEEP)))
 
-    ok = False
-    last_err = ""
-    for attempt in range(2):
-        with ui_ax_lock("rename-conv", PRIORITY_LOW, wait_sec=15.0) as locked:
-            if locked:
-                rc, resp = run_helper_json(
-                    ["rename-conv", "--conv-id", conv_id, "--title", title],
-                    timeout_sec=RENAME_HELPER_TIMEOUT_SEC,
-                )
-                if rc == 0 and resp.get("ok") and resp.get("renamed"):
-                    ok = True
-                    last_err = ""
+    try:
+        lock_fh = open(IDLE_HOUSEKEEP_LOCK_FILE, "a+")
+    except OSError:
+        return 0
+
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+
+        start_ts = time.time()
+        while True:
+            if not STATE_DIR.is_dir():
+                return 0
+            if count_live_active_tasks() > 0:
+                return 0
+            base_ts = max(start_ts, _read_last_activity_ts(start_ts))
+            rem = (base_ts + delay_sec) - time.time()
+            if rem <= 0:
+                break
+            time.sleep(min(0.5, rem))
+
+        if not STATE_DIR.is_dir() or count_live_active_tasks() > 0:
+            return 0
+
+        # 收集未清理且未受置顶保护的已完成自动化会话
+        with state_lock():
+            reg = load_task_registry_unlocked()
+            if reap_dead_registry_tasks_unlocked(reg):
+                save_task_registry_unlocked(reg)
+            tasks = reg.get("tasks") or {}
+            conv_groups: dict[str, dict] = {}
+            for tid, entry in tasks.items():
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("conv_id") or "").strip()
+                if not cid or entry.get("pruned") or entry.get("pinned_protected"):
+                    continue
+                is_active = str(entry.get("state") or "") in ("initializing", "queued", "dispatching", "running") and pid_alive(int(entry.get("pid") or 0))
+                ts_val = float(entry.get("started_ts") or entry.get("dispatched_at") or 0.0)
+                grp = conv_groups.get(cid)
+                if grp is None:
+                    conv_groups[cid] = {
+                        "conv_id": cid,
+                        "latest_ts": ts_val,
+                        "task_ids": [tid],
+                        "active": is_active,
+                    }
+                else:
+                    grp["latest_ts"] = max(grp["latest_ts"], ts_val)
+                    grp["task_ids"].append(tid)
+                    grp["active"] = grp["active"] or is_active
+
+        finished_convs = [g for g in conv_groups.values() if not g["active"]]
+        finished_convs.sort(key=lambda g: g["latest_ts"], reverse=True)
+        overflow = finished_convs[keep:]
+
+        deleted_ids: list[str] = []
+        skipped_pinned: list[str] = []
+        aborted_by_activity = False
+
+        def _should_yield_now() -> bool:
+            if not STATE_DIR.is_dir() or count_live_active_tasks() > 0:
+                return True
+            now_t = time.time()
+            if (now_t - _read_last_activity_ts(start_ts)) < delay_sec:
+                return True
+            my_pid = os.getpid()
+            for tk in _list_live_tickets(now_t):
+                t_pid = _parse_ticket_pid(tk.name)
+                if t_pid > 0 and t_pid != my_pid:
+                    return True
+            return False
+
+        # 1) 优先立即执行轻量 hide-if-idle（~40ms），确保满 delay_sec 后窗口零延迟隐藏，不被旧会话扫描拖慢
+        hide_ok = False
+        hide_resp: dict = {}
+        with ui_ax_lock("hide-if-idle", PRIORITY_LOW, wait_sec=5.0) as locked:
+            if locked and not _should_yield_now():
+                rc_hide, hide_resp = run_helper_json(["hide-if-idle"], timeout_sec=10.0)
+                hide_ok = rc_hide == 0 and bool(hide_resp.get("ok"))
+
+        # 2) 再以低优先级、单轮上限（<=5 条）滚动清理超限已完成自动化会话，并对已不存在/连续失联旧会话及时收口
+        max_prune_per_cycle = max(1, int(os.environ.get("GEMINI_APP_IDLE_PRUNE_BATCH", "5") or "5"))
+        prune_attempted = False
+        stale_pruned_ids: list[str] = []
+
+        for item in overflow[:max_prune_per_cycle]:
+            if _should_yield_now():
+                aborted_by_activity = True
+                break
+            cid = item["conv_id"]
+            prune_attempted = True
+            with ui_ax_lock("idle-prune", PRIORITY_LOW, wait_sec=5.0) as locked:
+                if not locked or _should_yield_now():
+                    aborted_by_activity = True
                     break
-                last_err = str(resp.get("error") or f"exit {rc}")
+                rc, resp = run_helper_json(["delete-conv", "--conv-id", cid], timeout_sec=15.0)
+            if resp.get("protected_pinned"):
+                skipped_pinned.append(cid)
+                with state_lock():
+                    reg = load_task_registry_unlocked()
+                    for tid in item["task_ids"]:
+                        if isinstance((reg.get("tasks") or {}).get(tid), dict):
+                            reg["tasks"][tid]["pinned_protected"] = True
+                    save_task_registry_unlocked(reg)
+            elif rc == 0 and resp.get("ok"):
+                was_deleted = bool(resp.get("deleted", resp.get("conv_found", True)))
+                if was_deleted:
+                    deleted_ids.append(cid)
+                    reason = "deleted"
+                else:
+                    stale_pruned_ids.append(cid)
+                    reason = "already_gone"
+                with state_lock():
+                    reg = load_task_registry_unlocked()
+                    for tid in item["task_ids"]:
+                        if isinstance((reg.get("tasks") or {}).get(tid), dict):
+                            reg["tasks"][tid]["pruned"] = True
+                            reg["tasks"][tid]["pruned_at"] = now_iso()
+                            reg["tasks"][tid]["pruned_reason"] = reason
+                    save_task_registry_unlocked(reg)
             else:
-                last_err = "ui_ax.lock 忙"
-        if attempt == 0 and retry_delay > 0:
-            time.sleep(retry_delay)
+                with state_lock():
+                    reg = load_task_registry_unlocked()
+                    for tid in item["task_ids"]:
+                        ent = (reg.get("tasks") or {}).get(tid)
+                        if isinstance(ent, dict):
+                            misses = int(ent.get("prune_miss_count") or 0) + 1
+                            ent["prune_miss_count"] = misses
+                            if misses >= 2:
+                                ent["pruned"] = True
+                                ent["pruned_at"] = now_iso()
+                                ent["pruned_reason"] = "stale_unreachable"
+                    save_task_registry_unlocked(reg)
 
-    if task_id:
-        patch = {
-            "rename_status": "done" if ok else "failed",
-            "rename_ok": ok,
-            "conv_title": title,
-        }
-        if last_err:
-            patch["rename_error"] = last_err
-        sync_task_record(task_id, state_file, patch)
-    return 0 if ok else 1
+        if aborted_by_activity or _should_yield_now():
+            return 0
+
+        # 3) 若执行过 idle-prune 曾触碰窗口，则再补一次 hide-if-idle 保证最终处于隐藏复位态
+        if prune_attempted or not hide_ok:
+            with ui_ax_lock("hide-if-idle", PRIORITY_LOW, wait_sec=5.0) as locked:
+                if locked and not _should_yield_now():
+                    rc_hide2, hide_resp2 = run_helper_json(["hide-if-idle"], timeout_sec=10.0)
+                    if rc_hide2 == 0 and bool(hide_resp2.get("ok")):
+                        hide_ok = True
+                        hide_resp = hide_resp2
+
+        if STATE_DIR.is_dir():
+            status_payload = {
+                "ts": now_iso(),
+                "delay_sec": delay_sec,
+                "keep": keep,
+                "deleted_count": len(deleted_ids),
+                "deleted_conv_ids": deleted_ids,
+                "stale_pruned_count": len(stale_pruned_ids),
+                "skipped_pinned": skipped_pinned,
+                "hide_ok": hide_ok,
+                "hide_response": hide_resp,
+            }
+            try:
+                atomic_write_json(IDLE_HOUSEKEEP_STATUS_FILE, status_payload)
+            except OSError:
+                pass
+        return 0
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fh.close()
 
 
 # MARK: - CLI Subcommands
@@ -1400,14 +1880,14 @@ def cmd_setup_roots(args) -> int:
 
 def cmd_deprecated_pool_stub(cmd_name: str, args) -> int:
     msg = (
-        f"[geminidock v2.0] 子命令 `{cmd_name}` 已废弃（v2.0 彻底废除跨任务复用池，每次 dispatch 自动新建独立专属会话），"
-        f"无需预建槽位。"
+        f"[geminidock v2.1] 子命令 `{cmd_name}` 已移除（跨任务复用池已彻底废除）。"
+        f"请改用 MCP `dispatch` 或 CLI `gemini-app-run --dir <项目目录> --brief <任务书>` 直接派发独立专属会话。"
     )
     if getattr(args, "json", False):
-        print(json.dumps({"ok": True, "deprecated": True, "command": cmd_name, "message": msg}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "code": 2, "deprecated": True, "command": cmd_name, "error": msg}, ensure_ascii=False))
     else:
-        print(msg)
-    return 0
+        eprint(msg)
+    return 2
 
 
 def cmd_dismiss_backup_prompt(_args) -> int:
@@ -1437,7 +1917,7 @@ def collect_live_status_snapshot(filter_dir: str = "", task_id: str = "") -> dic
                 continue
             status_val = str(st.get("state") or st.get("status") or "unknown")
             pid_val = int(st.get("pid") or 0)
-            if status_val in ("queued", "dispatching", "running") and not pid_alive(pid_val):
+            if status_val in ("initializing", "queued", "dispatching", "running") and not pid_alive(pid_val):
                 st["status"] = "exited"
                 st["state"] = "exited"
                 st["error"] = st.get("error") or "进程已退出"
@@ -1449,6 +1929,26 @@ def collect_live_status_snapshot(filter_dir: str = "", task_id: str = "") -> dic
             st.setdefault("state", st.get("status") or "unknown")
             tasks_map[tid] = st
 
+    max_conc = get_max_concurrent_tasks()
+    global_running_cnt = 0
+    global_queued_cnt = 0
+    for it in tasks_map.values():
+        if not isinstance(it, dict):
+            continue
+        alive = pid_alive(int(it.get("pid") or 0))
+        if not alive:
+            continue
+        st_val = str(it.get("state") or it.get("status") or "")
+        if st_val in ("dispatching", "running"):
+            global_running_cnt += 1
+        elif st_val == "queued":
+            global_queued_cnt += 1
+    global_slots = {
+        "running": global_running_cnt,
+        "queued": global_queued_cnt,
+        "max": max_conc,
+    }
+
     if task_id:
         entry = tasks_map.get(task_id)
         if entry is None:
@@ -1459,7 +1959,7 @@ def collect_live_status_snapshot(filter_dir: str = "", task_id: str = "") -> dic
         if entry is not None:
             entry = dict(entry)
             entry["pid_alive"] = pid_alive(int(entry.get("pid") or 0))
-        return {"task": entry, "history_notice": ""}
+        return {"task": entry, "global_slots": global_slots, "history_notice": ""}
 
     all_items = list(tasks_map.values())
     if filter_canon:
@@ -1494,10 +1994,11 @@ def collect_live_status_snapshot(filter_dir: str = "", task_id: str = "") -> dic
     if len(unpruned_convs) > warn_thresh:
         notice = (
             f"提示：当前已累计 {len(unpruned_convs)} 条自动化历史会话（超过 {warn_thresh} 条），"
-            f"可按需执行 `geminidock prune-history --keep 50 --execute` 清理旧自动化会话（100% 保护用户手动对话）。"
+            f"可按需执行 `geminidock prune-history --keep {DEFAULT_PRUNE_KEEP} --execute` 清理旧自动化会话（100% 保护用户手动与置顶对话）。"
         )
     return {
-        "max_concurrent_tasks": get_max_concurrent_tasks(),
+        "max_concurrent_tasks": max_conc,
+        "global_slots": global_slots,
         "running": active_running,
         "queued": queued,
         "recent": finished,
@@ -1518,7 +2019,7 @@ def cmd_status(args) -> int:
             if not task:
                 print(json.dumps({"ok": False, "error": f"未找到任务 {tid}"}, ensure_ascii=False))
                 return 1
-            print(json.dumps({"ok": True, **task}, ensure_ascii=False))
+            print(json.dumps({"ok": True, "global_slots": snap.get("global_slots"), **task}, ensure_ascii=False))
             return 0
         out = dict(snap)
         if not getattr(args, "all", False):
@@ -1621,7 +2122,7 @@ def cmd_cancel(args) -> int:
         reg = load_task_registry_unlocked()
         cur = (reg.get("tasks") or {}).get(tid)
         if isinstance(cur, dict):
-            if str(cur.get("state") or "") in ("queued", "dispatching", "running", "exited"):
+            if str(cur.get("state") or "") in ("initializing", "queued", "dispatching", "running", "exited"):
                 cur["state"] = "cancelled"
                 cur["status"] = "cancelled"
                 cur["queue_position"] = 0
@@ -1634,17 +2135,26 @@ def cmd_cancel(args) -> int:
             final_state = dict(cur)
         else:
             final_state = {"task_id": tid, "state": "cancelled", "conv_id": conv_id, "stop_verified": stop_verified}
+        touch_last_activity()
         pulse_slot_event()
 
-    # 同步更新 per-task JSON
+    # 同步更新 per-task JSON（严格校验 task_id 精确匹配，绝不误改 -01 兄弟文件）
     if TASKS_DIR.is_dir():
-        for sf in TASKS_DIR.glob(f"{tid}*.json"):
+        cand_files: list[Path] = list(TASKS_DIR.glob(f"{tid}-*.json"))
+        exact_sf = TASKS_DIR / f"{tid}.json"
+        if exact_sf.is_file():
+            cand_files.append(exact_sf)
+        for sf in cand_files:
             st = read_json(sf)
+            if str(st.get("task_id") or "") != tid:
+                continue
             st.update(final_state)
             try:
                 atomic_write_json(sf, st)
             except OSError:
                 pass
+
+    maybe_spawn_idle_housekeep()
 
     payload = {
         "ok": True,
@@ -1663,8 +2173,9 @@ def cmd_cancel(args) -> int:
 
 
 def cmd_prune_history(args) -> int:
-    """仅清理 task_registry.json 登记的已完成自动化会话，100% 保护用户手动对话。"""
-    keep = max(0, int(getattr(args, "keep", 50) if getattr(args, "keep", None) is not None else 50))
+    """仅清理 task_registry.json 登记的已完成自动化会话，100% 保护用户手动与置顶对话。"""
+    keep_arg = getattr(args, "keep", None)
+    keep = max(0, int(keep_arg if keep_arg is not None else DEFAULT_PRUNE_KEEP))
     older_days = getattr(args, "older_than_days", None)
     dry_run = not bool(getattr(args, "execute", False))
     if getattr(args, "dry_run", False):
@@ -1686,9 +2197,9 @@ def cmd_prune_history(args) -> int:
             if not isinstance(entry, dict):
                 continue
             cid = str(entry.get("conv_id") or "").strip()
-            if not cid or entry.get("pruned"):
+            if not cid or entry.get("pruned") or entry.get("pinned_protected"):
                 continue
-            is_active = str(entry.get("state") or "") in ("queued", "dispatching", "running") and pid_alive(int(entry.get("pid") or 0))
+            is_active = str(entry.get("state") or "") in ("initializing", "queued", "dispatching", "running") and pid_alive(int(entry.get("pid") or 0))
             ts_val = float(entry.get("started_ts") or entry.get("dispatched_at") or 0.0)
             grp = conv_groups.get(cid)
             if grp is None:
@@ -1718,6 +2229,7 @@ def cmd_prune_history(args) -> int:
         candidates = overflow
 
     deleted_ids: list[str] = []
+    skipped_pinned: list[str] = []
     failed_items: list[dict] = []
     if not dry_run and candidates:
         for item in candidates:
@@ -1727,7 +2239,15 @@ def cmd_prune_history(args) -> int:
                     failed_items.append({"conv_id": cid, "error": "ui_ax.lock 忙"})
                     continue
                 rc, resp = run_helper_json(["delete-conv", "--conv-id", cid], timeout_sec=15.0)
-            if rc == 0 and resp.get("ok"):
+            if resp.get("protected_pinned"):
+                skipped_pinned.append(cid)
+                with state_lock():
+                    reg = load_task_registry_unlocked()
+                    for tid in item["task_ids"]:
+                        if isinstance((reg.get("tasks") or {}).get(tid), dict):
+                            reg["tasks"][tid]["pinned_protected"] = True
+                    save_task_registry_unlocked(reg)
+            elif rc == 0 and resp.get("ok"):
                 deleted_ids.append(cid)
                 with state_lock():
                     reg = load_task_registry_unlocked()
@@ -1749,6 +2269,8 @@ def cmd_prune_history(args) -> int:
         "kept_count": len(kept),
         "candidate_count": len(candidates),
         "deleted_count": len(deleted_ids),
+        "skipped_pinned_count": len(skipped_pinned),
+        "skipped_pinned_conv_ids": skipped_pinned,
         "protected_manual_chats": "100% untouched (strict whitelist via task_registry.json)",
         "candidates": [
             {"conv_id": g["conv_id"], "conv_title": g["conv_title"], "project_dir": g["project_dir"], "task_ids": g["task_ids"]}
@@ -1791,11 +2313,13 @@ def cmd_run(args) -> int:
         return 2
 
     brief_text = brief_src.read_text(encoding="utf-8", errors="replace")
+    brief_sha256 = hashlib.sha256(brief_text.strip().encode("utf-8")).hexdigest()
     followup_task_id = (getattr(args, "followup_task_id", None) or "").strip()
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
     is_followup = bool(followup_task_id or target_conv_id)
+    force_dispatch = bool(getattr(args, "force", False))
 
-    # 1. 同任务 followup 强隔离校验（进入 ui_ax.lock 之前在 state_file.lock 完成！）
+    # 1. 同任务 followup 强隔离校验 或 非 followup 活跃去重硬校验（进入 ui_ax.lock 之前在 state_file.lock 完成！）
     owner_entry: dict | None = None
     root_task_id = ""
     prev_turns = 0
@@ -1814,16 +2338,36 @@ def cmd_run(args) -> int:
             return EXIT_CODE_CROSS_PROJECT_DENIED
         owner_pid = int(owner_entry.get("pid") or 0)
         owner_state = str(owner_entry.get("state") or owner_entry.get("status") or "")
-        if owner_state in ("queued", "dispatching", "running") and pid_alive(owner_pid):
+        if owner_state in ("initializing", "queued", "dispatching", "running") and pid_alive(owner_pid):
             eprint(f"错误（退出码 {EXIT_CODE_CONV_UNHEALTHY}）：原任务 {owner_entry.get('task_id')} (PID {owner_pid}) 仍在运行中，无法追问。")
             return EXIT_CODE_CONV_UNHEALTHY
         target_conv_id = resolved_cid
         root_task_id = str(owner_entry.get("root_task_id") or owner_entry.get("task_id") or "")
         prev_turns = int(owner_entry.get("turns") or 1)
+    elif not force_dispatch:
+        req_proj = os.path.realpath(str(project_dir))
+        with state_lock():
+            reg = load_task_registry_unlocked()
+            if reap_dead_registry_tasks_unlocked(reg):
+                save_task_registry_unlocked(reg)
+            for existing_tid, existing in (reg.get("tasks") or {}).items():
+                if not isinstance(existing, dict):
+                    continue
+                if str(existing.get("brief_sha256") or "") != brief_sha256:
+                    continue
+                ex_proj = os.path.realpath(str(existing.get("project_dir") or existing.get("dir") or ""))
+                ex_state = str(existing.get("state") or existing.get("status") or "")
+                ex_pid = int(existing.get("pid") or 0)
+                if ex_proj == req_proj and ex_state in ("initializing", "queued", "dispatching", "running") and pid_alive(ex_pid):
+                    eprint(
+                        f"错误（退出码 {EXIT_CODE_DUPLICATE_ACTIVE}）：同目录已存在相同任务书的活跃任务 "
+                        f"{existing_tid}（state={ex_state}, pid={ex_pid}），拒绝重复派发；如需强制重派请加 --force。"
+                    )
+                    return EXIT_CODE_DUPLICATE_ACTIVE
 
     # 2. 创建任务目录与拷贝 brief.md
     try:
-        task_id, task_dir = create_task_dir(project_dir)
+        task_id, task_dir = create_task_dir(project_dir, brief_sha256=brief_sha256)
         brief_dst = task_dir / "brief.md"
         result_path = task_dir / "result.md"
         shutil.copy2(brief_src, brief_dst)
@@ -1848,9 +2392,11 @@ def cmd_run(args) -> int:
     init_state = {
         "task_id": task_id,
         "root_task_id": root_task_id,
+        "brief_sha256": brief_sha256,
         "conv_id": target_conv_id if is_followup else "",
         "conv_title": conv_title,
         "rename_status": "skipped" if is_followup else "pending",
+        "rename_ok": False,
         "project_dir": str(project_dir),
         "dir": str(project_dir),
         "mount_dir": str(owner_entry.get("mount_dir") or project_dir) if is_followup and owner_entry else str(project_dir),
@@ -1869,6 +2415,8 @@ def cmd_run(args) -> int:
         "foreground_sec": 0.0,
         "queue_position": 0,
         "queued_in_governor": False,
+        "tool_allowed_count": 0,
+        "last_tool_allowed": "",
         "brief_src": str(brief_src),
         "brief_copy": str(brief_dst),
         "result_path": str(result_path),
@@ -1908,71 +2456,102 @@ def cmd_run(args) -> int:
             "finished_at": now_iso(),
         })
         pulse_slot_event()
+        maybe_spawn_idle_housekeep()
         eprint(f"\n[geminidock] 已优雅中断任务 {task_id}（信号 {signum}, stop_verified={stop_verified}）")
         sys.exit(130)
 
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    # 3. 获取 4 路并发槽位（满槽则 FIFO + kqueue 零轮询排队）
-    dispatch_timeout_sec = get_dispatch_timeout_sec()
-    slot_acquired = acquire_concurrency_slot(task_id, my_pid, queued_ts, state_file, dispatch_timeout_sec)
-    if not slot_acquired:
-        elapsed = round(time.time() - queued_ts, 2)
-        err_msg = f"等待并发槽位超时（超过 {fmt_duration(dispatch_timeout_sec)}）"
-        sync_task_record(task_id, state_file, {
-            "state": "failed",
-            "status": "failed",
-            "app_state": "failed",
-            "queue_position": 0,
-            "queued_in_governor": False,
-            "error": err_msg,
-            "exit_code": 13,
-            "elapsed_sec": elapsed,
-            "finished_at": now_iso(),
-        })
-        pulse_slot_event()
-        eprint(f"派发失败（退出码 13）：{err_msg}")
-        return 13
-
     try:
+        # 3. 获取 4 路并发槽位（满槽则 FIFO + kqueue 零轮询排队，默认动态队列超时）
+        dispatch_timeout_sec = get_dispatch_timeout_sec()
+        slot_acquired = acquire_concurrency_slot(task_id, my_pid, queued_ts, state_file, timeout_sec=None)
+        if not slot_acquired:
+            elapsed = round(time.time() - queued_ts, 2)
+            err_msg = f"等待并发槽位超时（已排队 {fmt_duration(elapsed)}）"
+            sync_task_record(task_id, state_file, {
+                "state": "failed",
+                "status": "failed",
+                "app_state": "failed",
+                "queue_position": 0,
+                "queued_in_governor": False,
+                "error": err_msg,
+                "exit_code": EXIT_CODE_QUEUE_TIMEOUT,
+                "elapsed_sec": elapsed,
+                "finished_at": now_iso(),
+            })
+            eprint(f"派发失败（退出码 {EXIT_CODE_QUEUE_TIMEOUT}）：{err_msg}")
+            return EXIT_CODE_QUEUE_TIMEOUT
+
         # 4. 在短 ui_ax.lock (~2.5-3.5s) 内派发：新建独立会话 或 同任务追问
         dispatch_enter_ts = time.time()
         dispatch_deadline_ts = dispatch_enter_ts + dispatch_timeout_sec
-        with ui_ax_lock("followup-dispatch" if is_followup else "create-and-dispatch", PRIORITY_NORMAL, deadline_ts=dispatch_deadline_ts) as locked:
-            if not locked:
-                code = 13
-                resp = {"ok": False, "code": 13, "error": "等待 ui_ax.lock 超时"}
-            elif is_followup:
-                owner_mount = str((owner_entry or {}).get("mount_dir") or project_dir)
-                f_prompt = build_followup_prompt(project_dir, owner_mount, task_id)
-                helper_args = [
-                    "continue-conv",
-                    "--conv-id", target_conv_id,
-                    "--dir", str(project_dir),
-                    "--mount-dir", owner_mount,
-                    "--prompt", f_prompt,
-                    "--model", requested_model,
-                    "--skip-post-wait",
-                ]
-                code, resp = run_helper_json(helper_args)
-                if code == 0 and resp.get("ok") and resp.get("continued"):
-                    resp["dispatch_mode"] = "followup"
-                    resp["conv_id"] = target_conv_id
-                elif code == 0 and resp.get("ok") and not resp.get("continued"):
-                    code = EXIT_CODE_NEEDS_ATTENTION if resp.get("needs_attention") else EXIT_CODE_CONV_UNHEALTHY
-                    resp = {"ok": False, "code": code, "error": resp.get("message") or "原会话当前不可追问"}
-            else:
-                fallback_prompt = build_prompt(project_dir, str(project_dir), task_id)
-                helper_args = [
-                    "create-and-dispatch",
-                    "--dir", str(project_dir),
-                    "--task-id", task_id,
-                    "--prompt", fallback_prompt,
-                    "--model", requested_model,
-                    "--skip-post-wait",
-                ]
-                code, resp = run_helper_json(helper_args)
+        exclude_file: Path | None = None
+        try:
+            with ui_ax_lock("followup-dispatch" if is_followup else "create-and-dispatch", PRIORITY_NORMAL, deadline_ts=dispatch_deadline_ts) as locked:
+                if not locked:
+                    code = 13
+                    resp = {"ok": False, "code": 13, "error": "等待 ui_ax.lock 超时"}
+                elif is_followup:
+                    owner_mount = str((owner_entry or {}).get("mount_dir") or project_dir)
+                    f_prompt = build_followup_prompt(project_dir, owner_mount, task_id)
+                    helper_args = [
+                        "continue-conv",
+                        "--conv-id", target_conv_id,
+                        "--dir", str(project_dir),
+                        "--mount-dir", owner_mount,
+                        "--prompt", f_prompt,
+                        "--model", requested_model,
+                        "--skip-post-wait",
+                        "--keep-corner-active",
+                    ]
+                    code, resp = run_helper_json(helper_args)
+                    if code == 0 and resp.get("ok") and resp.get("continued"):
+                        resp["dispatch_mode"] = "followup"
+                        resp["conv_id"] = target_conv_id
+                    elif code == 0 and resp.get("ok") and not resp.get("continued"):
+                        code = EXIT_CODE_NEEDS_ATTENTION if resp.get("needs_attention") else EXIT_CODE_CONV_UNHEALTHY
+                        resp = {"ok": False, "code": code, "error": resp.get("message") or "原会话当前不可追问"}
+                else:
+                    known_convs = collect_known_conv_ids()
+                    exclude_file = STATE_DIR / f"exclude_convs_{os.getpid()}.json"
+                    exclude_file.write_text(json.dumps(known_convs, ensure_ascii=False), encoding="utf-8")
+                    fallback_prompt = build_prompt(project_dir, str(project_dir), task_id, conv_title=conv_title)
+                    helper_args = [
+                        "create-and-dispatch",
+                        "--dir", str(project_dir),
+                        "--task-id", task_id,
+                        "--prompt", fallback_prompt,
+                        "--model", requested_model,
+                        "--inline-title", conv_title,
+                        "--exclude-convs-file", str(exclude_file),
+                        "--keep-corner-active",
+                        "--skip-post-wait",
+                    ]
+                    code, resp = run_helper_json(helper_args)
+        finally:
+            if exclude_file is not None:
+                try:
+                    exclude_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if resp.get("maybe_sent"):
+            err_msg = str(resp.get("error") or "派发状态不确定（maybe_sent=true），中止防止重复发送")
+            elapsed = round(time.time() - queued_ts, 2)
+            sync_task_record(task_id, state_file, {
+                "state": "failed",
+                "status": "failed",
+                "app_state": "failed",
+                "maybe_sent": True,
+                "error": err_msg,
+                "exit_code": 14,
+                "elapsed_sec": elapsed,
+                "finished_at": now_iso(),
+            })
+            eprint(f"派发失败（退出码 14, maybe_sent=true）：{err_msg}")
+            return 14
 
         if code != 0 or not resp.get("ok") or not (resp.get("conv_id") or active_conv_id):
             exit_code = code if code != 0 else 14
@@ -2002,13 +2581,18 @@ def cmd_run(args) -> int:
         dispatch_done_ts = time.time()
         queue_wait_sec = round(max(0.0, dispatch_enter_ts - queued_ts), 2)
         dispatch_sec = round(max(0.0, dispatch_done_ts - dispatch_enter_ts), 2)
+        renamed_ok = bool(resp.get("renamed"))
+        inline_rename_ms = resp.get("inline_rename_ms")
+        rename_status = "skipped" if is_followup else ("done" if renamed_ok else "fallback_prompt_title")
 
         touch_alive_file(task_dir)
-        sync_task_record(task_id, state_file, {
+        run_patch = {
             "conv_id": active_conv_id,
             "mount_dir": actual_mount,
             "folder_mode": folder_mode,
             "dispatch_mode": str(resp.get("dispatch_mode") or "new_dedicated"),
+            "rename_status": rename_status,
+            "rename_ok": renamed_ok if not is_followup else False,
             "requested_model": requested_model,
             "actual_model": actual_model,
             "model_tier": actual_model,
@@ -2017,6 +2601,7 @@ def cmd_run(args) -> int:
             "downgrade_reason": downgrade_reason,
             "quota_reset_hint": quota_reset_hint,
             "foreground_sec": fg_sec,
+            "sidebar_scrolled": bool(resp.get("sidebar_scrolled", False)),
             "prev_app": str(resp.get("prev_app") or ""),
             "desktop_restored": bool(resp.get("desktop_restored", True)),
             "state": "running",
@@ -2028,9 +2613,12 @@ def cmd_run(args) -> int:
             "dispatch_seconds": dispatch_sec,
             "started_ts": dispatch_done_ts,
             "dispatched_at": now_iso(),
-        })
+        }
+        if inline_rename_ms is not None:
+            run_patch["inline_rename_ms"] = inline_rename_ms
+        sync_task_record(task_id, state_file, run_patch)
 
-        # 6. 锁外后台：记录/清理自动书签 LRU(20) + 启动 0ms 阻塞异步改名
+        # 6. 锁外后台：记录/清理自动书签 LRU(20)
         if not is_followup:
             register_and_prune_auto_bookmarks(
                 project_dir=str(project_dir),
@@ -2038,12 +2626,11 @@ def cmd_run(args) -> int:
                 bookmark_key=str(resp.get("bookmark_key") or ""),
                 user_alias=str(resp.get("active_user_alias") or ""),
             )
-            spawn_async_bg_rename(task_id, active_conv_id, conv_title, state_file)
 
         downgrade_note = f" [已降级: {requested_model}->{actual_model}, reason={downgrade_reason}]" if model_downgraded else ""
         eprint(
             f"[geminidock] 任务 {task_id} 已起飞（conv={active_conv_id}, folder={folder_mode}, "
-            f"model={actual_model}{downgrade_note}, fg={fg_sec:.3f}s, title={conv_title}），"
+            f"model={actual_model}{downgrade_note}, fg={fg_sec:.3f}s, rename={rename_status}, title={conv_title}），"
             f"kqueue 监听 {result_path} 末行 DONE..."
         )
 
@@ -2060,18 +2647,23 @@ def cmd_run(args) -> int:
         last_continue_check_ts = dispatch_done_ts
         last_result_size = result_path.stat().st_size if result_path.is_file() else 0
         last_result_grow_ts = dispatch_done_ts if last_result_size > 0 else 0.0
-        last_file_activity = latest_task_dir_mtime(task_dir)
+        last_file_activity = latest_workspace_mtime(project_dir, task_dir)
         continue_count = 0
         no_progress_continue_count = 0
+        continue_error_retries = 0
+        last_continue_error = ""
         extended_count = 0
+        tool_allowed_count = 0
         needs_attention_since: float | None = None
         conv_not_found_since: float | None = None
         quota_breaker_hit = False
 
         while True:
             now = time.time()
+            in_first_window = (now - dispatch_done_ts) < FIRST_WINDOW_CHECK_DURATION_SEC
+            eff_check_sec = min(continue_check_sec, FIRST_WINDOW_CHECK_INTERVAL_SEC) if in_first_window else continue_check_sec
             # 计算距下次巡检/超时的阻塞窗口，期间 kqueue 毫秒级唤醒
-            next_check_in = max(0.05, (last_continue_check_ts + continue_check_sec) - now)
+            next_check_in = max(0.05, (last_continue_check_ts + eff_check_sec) - now)
             rem_deadline = max(0.0, deadline_ts - now)
             wait_window = min(DEFAULT_POLL_SEC, next_check_in, max(0.05, rem_deadline))
 
@@ -2112,7 +2704,7 @@ def cmd_run(args) -> int:
                 except OSError:
                     pass
 
-            cur_dir_mtime = latest_task_dir_mtime(task_dir)
+            cur_dir_mtime = latest_workspace_mtime(project_dir, task_dir)
             if cur_dir_mtime > last_file_activity:
                 last_file_activity = cur_dir_mtime
                 no_progress_continue_count = 0
@@ -2146,20 +2738,37 @@ def cmd_run(args) -> int:
             # 30s 全局单例低频 dismiss-backup（0 锁风暴）
             try_dismiss_backup_global_singleton()
 
-            # 60s 健康巡检（若最近 30s 有文件/result 推进，智能跳过 AX conv-status 读锁）
-            if (now - last_continue_check_ts) >= continue_check_sec:
+            # 自适应健康巡检：前 60s 每 <=12s 且不跳过；60s 后结合项目工作目录 mtime 跳过冗余巡检
+            in_first_window = (now - dispatch_done_ts) < FIRST_WINDOW_CHECK_DURATION_SEC
+            eff_check_sec = min(continue_check_sec, FIRST_WINDOW_CHECK_INTERVAL_SEC) if in_first_window else continue_check_sec
+            if (now - last_continue_check_ts) >= eff_check_sec:
                 last_continue_check_ts = now
-                recently_active = (
-                    (last_result_grow_ts > 0.0 and (now - last_result_grow_ts) <= SMART_SKIP_ACTIVE_WINDOW_SEC)
-                    or ((now - last_file_activity) <= SMART_SKIP_ACTIVE_WINDOW_SEC)
-                )
-                if recently_active:
-                    touch_alive_file(task_dir, now)
-                    continue
+                if not in_first_window:
+                    recently_active = (
+                        (last_result_grow_ts > 0.0 and (now - last_result_grow_ts) <= SMART_SKIP_ACTIVE_WINDOW_SEC)
+                        or ((now - last_file_activity) <= SMART_SKIP_ACTIVE_WINDOW_SEC)
+                    )
+                    if recently_active:
+                        touch_alive_file(task_dir, now)
+                        continue
 
-                chk_ok, chk_data = try_check_conv_status(active_conv_id, allow_tool=True)
+                watch_convs = collect_active_watch_convs()
+                chk_ok, chk_data = try_check_conv_status(
+                    active_conv_id,
+                    allow_tool=True,
+                    watch_convs=watch_convs,
+                    keep_corner_active=True,
+                )
                 if not chk_ok:
                     continue
+
+                if chk_data.get("sidebar_scrolled"):
+                    sync_task_record(task_id, state_file, {"sidebar_scrolled": True})
+
+                batch_allowed = chk_data.get("batch_allowed")
+                if isinstance(batch_allowed, dict) and batch_allowed:
+                    record_batch_tool_allowed(batch_allowed)
+
                 if not chk_data.get("conv_found"):
                     if conv_not_found_since is None:
                         conv_not_found_since = now
@@ -2177,12 +2786,25 @@ def cmd_run(args) -> int:
                     continue
                 conv_not_found_since = None
 
+                # 先判 tool_allowed / batch_allowed[active_conv_id] / in_progress，再判 needs_attention
+                batch_for_me = batch_allowed.get(active_conv_id) if isinstance(batch_allowed, dict) else None
+                direct_tool_allowed = chk_data.get("tool_allowed")
+                if direct_tool_allowed or batch_for_me or chk_data.get("in_progress"):
+                    needs_attention_since = None
+                    touch_alive_file(task_dir, now)
+                    if direct_tool_allowed and not batch_for_me:
+                        lbl = direct_tool_allowed if isinstance(direct_tool_allowed, str) else ""
+                        increment_task_tool_allowed(task_id, state_file, label=lbl)
+                    else:
+                        sync_task_record(task_id, state_file, {"app_state": "working"})
+                    continue
+
                 if chk_data.get("needs_attention"):
                     if needs_attention_since is None:
                         needs_attention_since = now
                         sync_task_record(task_id, state_file, {"app_state": "needs_attention", "needs_attention_since": now_iso()})
                     if (now - needs_attention_since) >= needs_attention_fail_sec:
-                        stop_active_conversation(active_conv_id)
+                        stop_ok = stop_active_conversation(active_conv_id)
                         reason = f"会话 {active_conv_id} 停在「需要注意」超 {fmt_duration(needs_attention_fail_sec)}"
                         sync_task_record(task_id, state_file, {
                             "state": "failed",
@@ -2190,6 +2812,7 @@ def cmd_run(args) -> int:
                             "app_state": "needs_attention",
                             "error": reason,
                             "exit_code": EXIT_CODE_NEEDS_ATTENTION,
+                            "stop_verified": stop_ok,
                             "elapsed_sec": round(now - dispatch_done_ts, 2),
                             "finished_at": now_iso(),
                         })
@@ -2198,15 +2821,14 @@ def cmd_run(args) -> int:
                     continue
                 needs_attention_since = None
 
-                if chk_data.get("in_progress") or chk_data.get("tool_allowed"):
-                    touch_alive_file(task_dir, now)
-                    sync_task_record(task_id, state_file, {"app_state": "working"})
-                    continue
-
-                # 会话已停且未写 DONE：若触发 OUT_OF_QUOTA 熔断则直接失败交回，否则最多同会话自动续跑 2 次
+                # 会话已停且未写 DONE：若触发 OUT_OF_QUOTA 熔断则以退出码 20 失败交回，否则最多同会话自动续跑 2 次
                 done_now, detail_now = check_result_done(result_path)
                 if done_now:
                     continue
+                if not quota_breaker_hit and detect_result_out_of_quota(result_path):
+                    quota_breaker_hit = True
+                    sync_task_record(task_id, state_file, {"quota_alert": "IMAGE_GENERATION_OUT_OF_QUOTA"})
+                    record_local_alert("out_of_quota", f"任务 {task_id} 检测到生图配额耗尽 (OUT_OF_QUOTA)，已开启熔断禁止盲续跑")
                 if quota_breaker_hit:
                     reason = f"检测到生图配额耗尽 (OUT_OF_QUOTA) 且会话已停止，熔断退出不再盲续跑：{detail_now}"
                     sync_task_record(task_id, state_file, {
@@ -2214,27 +2836,38 @@ def cmd_run(args) -> int:
                         "status": "failed",
                         "app_state": "failed",
                         "error": reason,
-                        "exit_code": EXIT_CODE_CONTINUE_EXHAUSTED,
+                        "exit_code": EXIT_CODE_QUOTA_EXHAUSTED,
                         "elapsed_sec": round(now - dispatch_done_ts, 2),
                         "finished_at": now_iso(),
                     })
-                    eprint(f"错误（退出码 {EXIT_CODE_CONTINUE_EXHAUSTED}）：{reason}")
-                    return EXIT_CODE_CONTINUE_EXHAUSTED
+                    eprint(f"错误（退出码 {EXIT_CODE_QUOTA_EXHAUSTED}）：{reason}")
+                    return EXIT_CODE_QUOTA_EXHAUSTED
 
                 if no_progress_continue_count < MAX_CONTINUE_COUNT and continue_count < MAX_TOTAL_CONTINUE_COUNT:
                     cont_prompt = build_continue_prompt(project_dir, actual_mount, task_id)
-                    c_code, c_data = continue_conv_locked(active_conv_id, project_dir, actual_mount, cont_prompt)
+                    c_code, c_data = continue_conv_locked(active_conv_id, project_dir, actual_mount, cont_prompt, keep_corner_active=True)
                     if c_code == 0 and c_data.get("ok") and (c_data.get("continued") or c_data.get("in_progress")):
                         if c_data.get("continued"):
                             continue_count += 1
                             no_progress_continue_count += 1
+                        continue_error_retries = 0
                         touch_alive_file(task_dir, time.time())
                         sync_task_record(task_id, state_file, {"continue_count": continue_count, "app_state": "working"})
                         eprint(f"[geminidock] 任务 {task_id} 提前停机无 DONE，已发送第 {continue_count}/{MAX_CONTINUE_COUNT} 次同会话续跑。")
                         continue
+                    last_continue_error = str(c_data.get("error") or c_data.get("message") or f"continue-conv exit {c_code}")
+                    sync_task_record(task_id, state_file, {"last_continue_error": last_continue_error})
+                    if continue_error_retries < MAX_CONTINUE_ERROR_RETRIES:
+                        continue_error_retries += 1
+                        eprint(
+                            f"[geminidock] 任务 {task_id} 续跑失败（第 {continue_error_retries}/{MAX_CONTINUE_ERROR_RETRIES} 次重试）："
+                            f"{last_continue_error}"
+                        )
+                        continue
                 elapsed = round(now - dispatch_done_ts, 2)
-                reason = f"会话 {active_conv_id} 提前停止且续跑 {no_progress_continue_count}/{MAX_CONTINUE_COUNT} 次后仍无末行 DONE：{detail_now}"
-                sync_task_record(task_id, state_file, {
+                err_suffix = f"；最近续跑错误：{last_continue_error}" if last_continue_error else ""
+                reason = f"会话 {active_conv_id} 提前停止且续跑 {no_progress_continue_count}/{MAX_CONTINUE_COUNT} 次后仍无末行 DONE：{detail_now}{err_suffix}"
+                fail_patch = {
                     "state": "failed",
                     "status": "failed",
                     "app_state": "failed",
@@ -2243,18 +2876,22 @@ def cmd_run(args) -> int:
                     "continue_count": continue_count,
                     "elapsed_sec": elapsed,
                     "finished_at": now_iso(),
-                })
+                }
+                if last_continue_error:
+                    fail_patch["last_continue_error"] = last_continue_error
+                sync_task_record(task_id, state_file, fail_patch)
                 eprint(f"错误（退出码 {EXIT_CODE_CONTINUE_EXHAUSTED}）：{reason}")
                 return EXIT_CODE_CONTINUE_EXHAUSTED
     finally:
-        # 无论成功、失败、超时或中断，立即释放并发槽并毫秒级唤醒排队队首
+        # 无论成功、失败、超时或中断，立即释放并发槽并毫秒级唤醒排队队首，空闲时拉起守护进程
         pulse_slot_event()
+        maybe_spawn_idle_housekeep()
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gemini-app-run",
-        description="geminidock v2.0: 单任务隔离、真后台、kqueue 毫秒唤醒的 Gemini.app 任务调度引擎。",
+        description="geminidock v2.1: 单任务隔离、真后台、kqueue 毫秒唤醒的 Gemini.app 任务调度引擎。",
     )
     p.add_argument(
         "command",
@@ -2262,7 +2899,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=[
             "status", "check", "show", "dump", "resolve-mount", "connect-folder", "setup-roots",
             "cancel", "prune-history", "dismiss-backup-prompt", "rename-conv", "read-model",
-            "prepare-pool", "pool-status", "pool-free", "_bg-rename",
+            "prepare-pool", "pool-status", "pool-free", "_idle-housekeep",
         ],
         help="子命令：status / check / show / cancel / prune-history / resolve-mount / connect-folder / dump / read-model",
     )
@@ -2275,15 +2912,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--conv-title", help="--title 的兼容别名")
     p.add_argument("--conv-id", help="同任务追问/重命名的会话 ID（严格校验项目归属）")
     p.add_argument("--followup-task-id", help="同任务追问的原 task_id（推荐，严格校验项目归属）")
-    p.add_argument("--task-id", help="配合 status / cancel / _bg-rename 使用的任务 ID")
-    p.add_argument("--state-file", help="内部 _bg-rename 使用的状态文件路径")
+    p.add_argument("--task-id", help="配合 status / cancel 使用的任务 ID")
+    p.add_argument("--force", action="store_true", help="强制派发，跳过同目录同任务书活跃去重校验")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="总超时（分钟，默认 15）")
-    p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="兼容参数（v2.0 已改用 kqueue 事件唤醒）")
-    p.add_argument("--keep", type=int, default=50, help="配合 prune-history：保留最近 N 条已完成自动化会话（默认 50）")
+    p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="兼容参数（v2.1 已改用 kqueue 事件唤醒）")
+    p.add_argument(
+        "--delay-sec",
+        type=float,
+        default=_env_float("GEMINI_APP_IDLE_HIDE_DELAY_SEC", 30.0),
+        help="配合 _idle-housekeep：空闲等待秒数（默认 30s）",
+    )
+    p.add_argument(
+        "--keep",
+        type=int,
+        default=_env_int("GEMINI_APP_IDLE_PRUNE_KEEP", DEFAULT_PRUNE_KEEP),
+        help="配合 prune-history / _idle-housekeep：保留最近 N 条已完成自动化会话（默认 40）",
+    )
     p.add_argument("--older-than-days", type=float, help="配合 prune-history：仅清理早于 N 天的自动化会话")
     p.add_argument("--dry-run", action="store_true", help="配合 prune-history：仅预览不删除（默认开启）")
     p.add_argument("--execute", action="store_true", help="配合 prune-history：显式执行侧栏删除")
-    p.add_argument("--count", type=int, default=1, help="兼容旧 prepare-pool 参数")
+    p.add_argument("--count", type=int, default=1, help="兼容旧参数")
     p.add_argument("--all", action="store_true", help="配合 status：显示全部历史任务")
     p.add_argument("--json", action="store_true", help="输出原始 JSON")
     p.add_argument("--allow-folder-menu", action="store_true", help="兼容旧参数")
@@ -2295,8 +2943,8 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
-    if args.command == "_bg-rename":
-        return cmd_bg_rename(args)
+    if args.command == "_idle-housekeep":
+        return cmd_idle_housekeep(args)
     if args.command == "status":
         return cmd_status(args)
     if args.command == "check":
