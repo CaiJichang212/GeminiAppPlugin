@@ -11,9 +11,9 @@ usage() {
   cat <<'EOF'
 用法 / Usage: bash install.sh [OPTIONS]
 
-将 GeminiDock v2.1 安装到 ~/.local/share/geminidock，原地原子编译 gemini-ax-helper，
+将 GeminiDock v2.2 安装到 ~/.local/share/geminidock，原地原子编译 gemini-ax-helper，
 更新 ~/.local/bin/{geminidock,gemini-app-run} 软链，同步宿主 Skill 到 ~/.agents/skills/gemini-app/SKILL.md，
-并在检测到 Antigravity MCP 目录时导出 6 工具 Schema（严格防套娃：绝不写入 ~/.gemini/config/skills/）。
+并在检测到 Antigravity MCP 目录时导出 7 工具 Schema（严格防套娃：绝不写入 ~/.gemini/config/skills/）。
 
 选项 / Options:
   --dry-run        仅演练并打印将执行的操作
@@ -48,7 +48,7 @@ FORBIDDEN_GEMINI_SKILL_DIR="$HOME/.gemini/config/skills/gemini-app"
 AGY_MCP_ROOT="$HOME/.gemini/antigravity/mcp"
 AGY_MCP_DIR="$AGY_MCP_ROOT/gemini-app"
 
-echo "=== GeminiDock v2.1 编译与同步部署 ==="
+echo "=== GeminiDock v2.2 编译与同步部署 ==="
 
 OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
@@ -101,7 +101,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] 将更新软链: $DOCK_LINK & $BIN_LINK -> $INSTALL_DIR/gemini-app-run"
   echo "[dry-run] 将同步宿主 Skill -> $HOST_SKILL_DIR/SKILL.md（防套娃：绝不写入 $FORBIDDEN_GEMINI_SKILL_DIR）"
   if [[ -d "$AGY_MCP_DIR" || -d "$AGY_MCP_ROOT" ]]; then
-    echo "[dry-run] 将同步 6 工具 MCP Schema JSON -> $AGY_MCP_DIR"
+    echo "[dry-run] 将同步 7 工具 MCP Schema JSON -> $AGY_MCP_DIR"
   fi
   "$SCRIPT_DIR/gemini-app-run" --help >/dev/null
   echo "✓ [dry-run] gemini-app-run --help 正常"
@@ -166,7 +166,7 @@ if [[ -f "$SCRIPT_DIR/skills/gemini-app/SKILL.md" ]]; then
   fi
 fi
 
-# 5. 若 Antigravity MCP 目录存在，同步导出 6 工具 Schema JSON
+# 5. 若 Antigravity MCP 目录存在，同步导出 7 工具 Schema JSON
 if [[ -d "$AGY_MCP_DIR" || -d "$AGY_MCP_ROOT" ]]; then
   mkdir -p "$AGY_MCP_DIR"
   python3 - "$INSTALL_DIR/mcp_server.py" "$AGY_MCP_DIR" <<'PY'
@@ -251,4 +251,4 @@ if [[ "$SKIP_CHECK" -eq 0 ]]; then
 fi
 
 echo ""
-echo "✓ GeminiDock v2.1 部署完成！"
+echo "✓ GeminiDock v2.2 部署完成！"

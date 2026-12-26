@@ -12,7 +12,7 @@ fail() { FAIL=$((FAIL+1)); printf "  [FAIL] %s\n" "$1"; }
 info() { printf "  [INFO] %s\n" "$1"; }
 
 echo "================================================================"
-echo "  GeminiDock v2.1 环境体检 (doctor)"
+echo "  GeminiDock v2.2 环境体检 (doctor)"
 echo "================================================================"
 
 echo ""
@@ -129,7 +129,7 @@ except Exception:
 fi
 
 echo ""
-echo "4. MCP Server v2.1 握手与防套娃护栏"
+echo "4. MCP Server v2.2 握手与防套娃护栏"
 if [[ -f "$HOME/.agents/skills/gemini-app/SKILL.md" ]]; then
   ok "宿主 Skill 已同步 (~/.agents/skills/gemini-app/SKILL.md)"
 else
@@ -147,7 +147,7 @@ if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
   MCP_TEST="$(python3 - "$INSTALL_DIR/mcp_server.py" <<'PY' 2>&1
 import json, subprocess, sys
 reqs = [
-    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"doctor","version":"2.1"}}},
+    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"doctor","version":"2.2"}}},
     {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}},
 ]
 p = subprocess.run([sys.executable, sys.argv[1]], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True, timeout=10)
@@ -155,7 +155,7 @@ if p.returncode != 0:
     print(p.stderr.strip()); sys.exit(1)
 resps = [json.loads(l) for l in p.stdout.strip().splitlines()]
 tools = [t["name"] for t in resps[1]["result"]["tools"]]
-expected = {"dispatch", "followup", "wait_done", "status", "cancel", "prune_history"}
+expected = {"dispatch", "followup", "wait_done", "wait_any", "status", "cancel", "prune_history"}
 missing = sorted(expected - set(tools))
 if missing:
     print("missing tools:", ",".join(missing)); sys.exit(1)
@@ -165,7 +165,7 @@ PY
   MCP_RC=$?
   set -e
   if [[ "$MCP_RC" -eq 0 ]]; then
-    ok "mcp_server.py v2.1 stdio 握手通过，6 工具就绪: ${MCP_TEST}"
+    ok "mcp_server.py v2.2 stdio 握手通过，7 工具就绪: ${MCP_TEST}"
   else
     fail "mcp_server.py 握手失败: ${MCP_TEST}"
   fi

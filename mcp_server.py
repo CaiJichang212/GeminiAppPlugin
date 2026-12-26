@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Stdio MCP server for geminidock v2.1:
+"""Stdio MCP server for geminidock v2.2:
 - dispatch (with Takeoff Handshake, brief_path passthrough, title, task_type, Carbon/Neon smart routing)
 - followup (same-task isolation, text_path passthrough, cross-project exit 22 denial)
-- wait_done (macOS native select.kqueue EVFILT_VNODE + EVFILT_PROC <10ms wakeup, TOCTOU-free, truncated terminal output)
+- wait_done / wait_any (macOS native select.kqueue EVFILT_VNODE + EVFILT_PROC <10ms wakeup, TOCTOU-free, truncated terminal output)
 - status (live sysctl pid_alive check, dir filter, global_slots, >150 automated history notice)
 - cancel (graceful SIGTERM stop-conv + slot release)
 - prune_history (whitelist-only automated history pruning, 100% manual & pinned chat protection)
@@ -53,7 +53,7 @@ BRIEF_TTL_SECONDS = 86400.0
 
 _NON_TERMINAL_STATES = frozenset({"initializing", "queued", "dispatching", "running"})
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "timeout", "exited"})
-_WAIT_POOL_TOOLS = frozenset({"dispatch", "followup", "wait_done"})
+_WAIT_POOL_TOOLS = frozenset({"dispatch", "followup", "wait_done", "wait_any"})
 
 _SEQ_LOCK = threading.Lock()
 _SEQ_COUNTER = 0
@@ -74,7 +74,7 @@ try:
 except Exception:
     _LIBC = None
 
-SERVER_INFO = {"name": "gemini-app", "version": "2.1.0"}
+SERVER_INFO = {"name": "gemini-app", "version": "2.2.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
@@ -153,6 +153,36 @@ TOOLS = [
                 },
             },
             "required": ["task_id"],
+        },
+    },
+    {
+        "name": "wait_any",
+        "description": (
+            "基于单次 macOS 原生 select.kqueue (EVFILT_VNODE + EVFILT_PROC) 同时零轮询监听多个 task_ids，"
+            "任一任务进入终态（done/failed/cancelled/timeout/exited）即刻返回该任务的截断摘要及剩余任务快照；"
+            "全部超时返回 status='timeout' 及全部任务当前状态。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "要并发等待的非空 task_id 列表",
+                },
+                "wait_seconds": {
+                    "type": "number",
+                    "description": "本次调用最多等待秒数（默认 165，上限 165）",
+                    "default": 165,
+                },
+                "max_result_chars": {
+                    "type": "integer",
+                    "description": "完成任务 result 最大返回字符数（默认 300，超长保留前65%+后35%）",
+                    "default": 300,
+                },
+            },
+            "required": ["task_ids"],
         },
     },
     {
@@ -790,6 +820,230 @@ def _run_wait_done(
     return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
 
+def _run_wait_any(
+    task_ids: list[str],
+    wait_seconds: float = MAX_SYNC_WAIT_SECONDS,
+    max_result_chars: int = 300,
+) -> dict:
+    if not isinstance(task_ids, list) or not task_ids:
+        return _tool_error("wait_any 必须提供非空 task_ids 列表")
+    tids: list[str] = []
+    seen: set[str] = set()
+    for item in task_ids:
+        if not isinstance(item, str) or not item.strip():
+            return _tool_error("wait_any 的 task_ids 元素必须为非空字符串")
+        tid = item.strip()
+        if tid not in seen:
+            seen.add(tid)
+            tids.append(tid)
+
+    metas: dict[str, dict] = {}
+    missing: list[str] = []
+    for tid in tids:
+        m = _find_task_by_id(tid)
+        if not m:
+            missing.append(tid)
+        else:
+            metas[tid] = m
+    if missing:
+        return _tool_error(f"未找到任务记录：{', '.join(missing)}")
+
+    def _inspect_terminal(tid: str, fallback: dict) -> tuple[bool, bool, dict]:
+        m = _find_task_by_id(tid) or fallback
+        st = str(m.get("state") or m.get("status") or "")
+        pid = int(m.get("pid") or 0)
+        rp_str = str(m.get("result_path") or "")
+        rp = Path(rp_str) if rp_str else None
+        if st in _TERMINAL_STATES:
+            return True, st == "done", m
+        if rp is not None and _check_result_done(rp):
+            return True, True, m
+        if pid > 0 and not _pid_alive(pid):
+            m = _find_task_by_id(tid) or m
+            st2 = str(m.get("state") or m.get("status") or "")
+            return True, st2 == "done", m
+        return False, False, m
+
+    def _sync_done_meta(tid: str, fallback: dict) -> dict:
+        m = fallback
+        fin_dl = time.monotonic() + 0.5
+        while time.monotonic() < fin_dl:
+            m = _find_task_by_id(tid) or m
+            if str(m.get("state") or m.get("status") or "") == "done":
+                break
+            time.sleep(0.02)
+        return m
+
+    def _snapshot(p: dict) -> dict:
+        return {
+            "status": p["status"],
+            "pid": p["pid"],
+            "pid_alive": p["pid_alive"],
+            "conv_id": p["conv_id"],
+            "result_path": p["result_path"],
+            "result_bytes": p["result_bytes"],
+            "error": p["error"],
+        }
+
+    def _build_resp(completed_tid: str | None, confirmed_done: bool) -> dict:
+        tasks_snap: dict[str, dict] = {}
+        pending_ids: list[str] = []
+        completed_payload: dict | None = None
+        for t in tids:
+            is_term, c_done, m = _inspect_terminal(t, metas[t])
+            metas[t] = m
+            cur_st = str(m.get("state") or m.get("status") or "")
+            if ((t == completed_tid and confirmed_done) or c_done) and cur_st not in _TERMINAL_STATES:
+                m["state"] = "done"
+                m["status"] = "done"
+            if t == completed_tid:
+                completed_payload = _format_task_payload(m, include_result=True, max_result_chars=max_result_chars)
+                tasks_snap[t] = _snapshot(completed_payload)
+            else:
+                p = _format_task_payload(m, include_result=False)
+                tasks_snap[t] = _snapshot(p)
+                if not is_term and p["status"] in _NON_TERMINAL_STATES:
+                    pending_ids.append(t)
+        if completed_tid is not None and completed_payload is not None:
+            body = {
+                "status": completed_payload["status"],
+                "completed_task_id": completed_tid,
+                "completed_task": completed_payload,
+                "result": completed_payload.get("result", ""),
+                "result_truncated": completed_payload.get("result_truncated", False),
+                "result_total_chars": completed_payload.get("result_total_chars", 0),
+                "result_path": completed_payload.get("result_path", ""),
+                "pending_task_ids": pending_ids,
+                "tasks": tasks_snap,
+                "global_slots": _compute_global_slots(),
+            }
+        else:
+            body = {
+                "status": "timeout",
+                "completed_task_id": None,
+                "pending_task_ids": pending_ids,
+                "tasks": tasks_snap,
+                "global_slots": _compute_global_slots(),
+            }
+        return {"content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False, indent=2)}]}
+
+    for tid in tids:
+        is_term, conf_done, m = _inspect_terminal(tid, metas[tid])
+        metas[tid] = m
+        if is_term:
+            if conf_done and str(m.get("state") or m.get("status") or "") != "done":
+                metas[tid] = _sync_done_meta(tid, m)
+            return _build_resp(tid, conf_done)
+
+    eff_wait = min(max(0.1, float(wait_seconds)), MAX_SYNC_WAIT_SECONDS)
+    deadline = time.monotonic() + eff_wait
+    completed_tid: str | None = None
+    completed_confirmed_done = False
+
+    kq = select.kqueue()
+    dir_fds: dict[Path, int] = {}
+    file_fds: dict[str, tuple[int, int]] = {}
+    proc_registered: set[int] = set()
+    try:
+        while True:
+            for tid in tids:
+                is_term, conf_done, m = _inspect_terminal(tid, metas[tid])
+                metas[tid] = m
+                if is_term:
+                    if conf_done and str(m.get("state") or m.get("status") or "") != "done":
+                        metas[tid] = _sync_done_meta(tid, m)
+                    completed_tid = tid
+                    completed_confirmed_done = conf_done
+                    break
+
+                rp_str = str(m.get("result_path") or "")
+                rp = Path(rp_str) if rp_str else None
+                tdir = rp.parent if rp is not None else None
+                if tdir is not None and tdir not in dir_fds and tdir.is_dir():
+                    try:
+                        dfd = os.open(str(tdir), os.O_RDONLY)
+                        ev_dir = select.kevent(
+                            dfd,
+                            filter=select.KQ_FILTER_VNODE,
+                            flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                            fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_RENAME | select.KQ_NOTE_ATTRIB,
+                        )
+                        kq.control([ev_dir], 0, 0)
+                        dir_fds[tdir] = dfd
+                    except OSError:
+                        pass
+
+                pid = int(m.get("pid") or 0)
+                if pid > 0 and pid not in proc_registered and _pid_alive(pid) and hasattr(select, "KQ_FILTER_PROC"):
+                    try:
+                        ev_proc = select.kevent(
+                            pid,
+                            filter=select.KQ_FILTER_PROC,
+                            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                            fflags=select.KQ_NOTE_EXIT,
+                        )
+                        kq.control([ev_proc], 0, 0)
+                        proc_registered.add(pid)
+                    except OSError:
+                        pass
+
+                if rp is not None and rp.is_file():
+                    try:
+                        cur_ino = rp.stat().st_ino
+                    except OSError:
+                        cur_ino = None
+                    prev_fd, prev_ino = file_fds.get(tid, (None, None))
+                    if cur_ino is not None and cur_ino != prev_ino:
+                        if prev_fd is not None:
+                            try:
+                                os.close(prev_fd)
+                            except OSError:
+                                pass
+                            file_fds.pop(tid, None)
+                        try:
+                            ffd = os.open(str(rp), os.O_RDONLY)
+                            ev_f = select.kevent(
+                                ffd,
+                                filter=select.KQ_FILTER_VNODE,
+                                flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_RENAME | select.KQ_NOTE_ATTRIB,
+                            )
+                            kq.control([ev_f], 0, 0)
+                            file_fds[tid] = (ffd, cur_ino)
+                            if _check_result_done(rp):
+                                metas[tid] = _sync_done_meta(tid, m)
+                                completed_tid = tid
+                                completed_confirmed_done = True
+                                break
+                        except OSError:
+                            pass
+
+            if completed_tid is not None:
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            step = min(rem, 0.5 if len(proc_registered) < len(tids) else 1.0)
+            if dir_fds or file_fds or proc_registered:
+                kq.control(None, max(4, len(tids) * 2), step)
+            else:
+                time.sleep(min(rem, 0.1))
+    finally:
+        for ffd, _ in file_fds.values():
+            try:
+                os.close(ffd)
+            except OSError:
+                pass
+        for dfd in dir_fds.values():
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+        kq.close()
+
+    return _build_resp(completed_tid, completed_confirmed_done)
+
+
 def _run_status(
     show_all: bool = False,
     task_id: str = "",
@@ -952,6 +1206,23 @@ def handle_request(req: dict) -> dict | None:
                         tid,
                         wait_seconds=wait_sec,
                         max_result_chars=_resolve_max_result_chars(args),
+                    )
+        elif name == "wait_any":
+            raw_ids = args.get("task_ids")
+            if not isinstance(raw_ids, list) or not raw_ids:
+                res = _tool_error("wait_any 必须提供非空 task_ids 列表")
+            else:
+                try:
+                    wait_sec = float(args.get("wait_seconds", MAX_SYNC_WAIT_SECONDS))
+                    raw_max = args.get("max_result_chars")
+                    max_chars = 300 if raw_max is None else max(0, int(raw_max))
+                except (TypeError, ValueError) as exc:
+                    res = _tool_error(f"wait_any 数值参数非法：{exc}")
+                else:
+                    res = _run_wait_any(
+                        raw_ids,
+                        wait_seconds=wait_sec,
+                        max_result_chars=max_chars,
                     )
         elif name == "status":
             res = _run_status(

@@ -1,11 +1,11 @@
 <div align="center">
   <img src="assets/logo.svg" alt="GeminiDock Logo" width="108" />
-  <h1>GeminiAppPlugin (GeminiDock v2.1)</h1>
+  <h1>GeminiAppPlugin (GeminiDock v2.2)</h1>
   <p>
-    <strong>True-background macOS Gemini.app Task mode automation — 1-task-1-conversation isolation, auto confirmation approval, zero focus theft, and native kqueue millisecond wakeup for CLI &amp; 6-tool MCP</strong>
+    <strong>True-background macOS Gemini.app Task mode automation — 1-task-1-conversation isolation, auto confirmation approval, zero focus theft, and native kqueue millisecond wakeup for CLI &amp; 7-tool MCP</strong>
   </p>
   <p>
-    <em>把 macOS 原生 Gemini.app 任务模式升级为单任务隔离、真后台零打扰、kqueue 毫秒级唤醒的 CLI 与 6 工具 MCP 子代理引擎。</em>
+    <em>把 macOS 原生 Gemini.app 任务模式升级为单任务隔离、真后台零打扰、kqueue 毫秒级唤醒的 CLI 与 7 工具 MCP 子代理引擎。</em>
   </p>
 
   <p>
@@ -13,13 +13,13 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/GeminiAppPlugin/releases"><img src="https://img.shields.io/badge/Version-v2.1.0-blue?style=flat-square" alt="Version" /></a>
+    <a href="https://github.com/CaiJichang212/GeminiAppPlugin/releases"><img src="https://img.shields.io/badge/Version-v2.2.0-blue?style=flat-square" alt="Version" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" /></a>
     <a href="https://github.com/CaiJichang212/GeminiAppPlugin/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/GeminiAppPlugin?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/GeminiAppPlugin/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/GeminiAppPlugin?style=flat-square&logo=git" alt="GitHub Forks" /></a>
     <img src="https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 15+ Apple Silicon" />
     <img src="https://img.shields.io/badge/Python-3.9%2B%20Zero%20Deps-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+ Zero Deps" />
-    <img src="https://img.shields.io/badge/MCP-6%20Tools-6B46C1?style=flat-square" alt="MCP 6 Tools" />
+    <img src="https://img.shields.io/badge/MCP-7%20Tools-6B46C1?style=flat-square" alt="MCP 7 Tools" />
   </p>
 
   <p>
@@ -38,14 +38,14 @@
 > **TL;DR**: Pass a `project_dir` and on-disk `brief_path` → enforce a triple blank draft page guard, `<0.5s` in-lock atomic rename, 4-way FIFO queue, and active bottom-right stealth residence → auto-approve confirmation cards and collect `result.md` ending in `DONE` with `<10ms` native `kqueue` wakeup.
 
 <a id="features"></a>
-## ✨ Key Features (v2.1)
+## ✨ Key Features (v2.2)
 
 - **1-Task Isolation + Triple Blank Draft Guard + Anti-Redispatch**: Every `dispatch` creates a fresh dedicated Task conversation protected by a triple blank draft page guard. Duplicate active tasks for the same directory and brief are blocked with `exit 23`, and cross-project `followup` calls are rejected with `exit 22`. Dual locks (`state_file.lock` `<5ms` + `ui_ax.lock`) power a 4-way FIFO queue (queue timeout `exit 21`) with `<10ms` native `select.kqueue` (`EVFILT_VNODE`) wakeup.
 - **Auto Confirmation Card Approval + Zero-Scroll First-Screen Inspection**: Batch-inspects active tasks without scrolling the sidebar and automatically approves confirmation cards in priority order: **`在此对话中允许` (Allow in this chat) > `允许一次` (Allow once) > `允许` (Allow)**.
 - **`<0.5s` In-Lock Atomic Rename + Latest-40 Unpinned History Pruning**: Formats `[ProjectShortName] Summary` (≤30 chars) and renames atomically inside the dispatch lock in `<0.5s` to eliminate sidebar race conditions. History pruning keeps the **latest 40 unpinned automated conversations** by default (`prune-history --keep 40 --dry-run`), 100% preserving manual and pinned chats.
 - **Active Bottom-Right Residence + 30s Idle Auto-Hide**: `BackgroundWindowGuard` persists `last_non_gemini_app.json` (never locking onto Gemini itself), anchors the window off-screen at `(maxX-6, maxY-6)` while tasks are active, and auto-hides (`Cmd+H`) after 30s of full idle. Run `geminidock show` anytime to restore the centered window.
 - **Transparent Folder Mounting + Smart Model Routing & Quota Circuit Breaker**: Because running `Gemini.app` loads bookmarks at startup, **one-time manual connection of top-level workspace parent folders + `parent_fallback` subdirectory isolation** is the runtime norm, while `CFPreferences` auto-bookmarks (LRU 20) serve as pre-cold-start optimization. Routes `Carbon` / `Neon` by `task_type`, downgrades seamlessly to `Helium` on 5h tier limits, and trips `exit 20` (`OUT_OF_QUOTA`) when generation quota is exhausted.
-- **Zero-Dependency 6-Tool MCP Server v2.1**: Exposes `dispatch`, `followup`, `wait_done`, `status`, `cancel`, and `prune_history` with on-disk `brief_path` / `text_path` support, `max_result_chars=4000` capping, zero response body while `running`, `doctor.sh` diagnostics, and companion `colab-gpu` skill.
+- **Zero-Dependency 7-Tool MCP Server v2.2**: Exposes `dispatch`, `followup`, `wait_done`, **`wait_any`** (single-kqueue concurrent multi-task wait returning immediately on first completion with `max_result_chars=300` default), `status`, `cancel`, and `prune_history` with on-disk `brief_path` / `text_path` support, zero response body while `running`, `doctor.sh` diagnostics, and companion `colab-gpu` skill.
 
 ---
 
@@ -97,7 +97,7 @@ bash GeminiAppPlugin/install.sh --add-path
 ```bash
 bash GeminiAppPlugin/scripts/doctor.sh
 ```
-> Verifies macOS Accessibility (TCC) permissions, active-account model toggle, 6-tool MCP handshake, and anti-recursion guardrails.
+> Verifies macOS Accessibility (TCC) permissions, active-account model toggle, 7-tool MCP handshake, and anti-recursion guardrails.
 
 ### 4. Minimal Run Example
 ```bash
@@ -115,12 +115,13 @@ geminidock \
 <a id="mcp-cli"></a>
 ## 🔧 MCP Tools, CLI & Repository Layout
 
-### MCP Server v2.1 (6 Tools)
+### MCP Server v2.2 (7 Tools)
 
 | Tool | Key Parameters | Purpose |
 | :--- | :--- | :--- |
 | `dispatch` | `dir`, `brief_path` (preferred) / `brief_text`, `title?`, `model?`, `task_type?`, `timeout_min?`, `max_result_chars=4000` | Create a dedicated conversation and return after takeoff handshake (zero body while `running`/`queued`) |
-| `wait_done` | `task_id`, `wait_seconds=145`, `max_result_chars=4000` | Zero-polling `select.kqueue` wait returning `result.md` within milliseconds of `DONE` |
+| `wait_done` | `task_id`, `wait_seconds=145`, `max_result_chars=4000` | Zero-polling `select.kqueue` wait for a single task, returning `result.md` within milliseconds of `DONE` |
+| `wait_any` | `task_ids`, `wait_seconds=165`, `max_result_chars=300` | Single-`kqueue` concurrent wait across multiple task slots; returns immediately on first terminal task with remaining `pending_task_ids` |
 | `followup` | `task_id` / `conv_id`, `dir`, `text_path` (preferred) / `text`, `model?` | Continue work inside the **same task & project directory** (`exit 22` on mismatch) |
 | `status` | `task_id?`, `dir?`, `all?`, `max_result_chars=4000` | Live `pid_alive` verification with zero response body while `running` |
 | `cancel` | `task_id` | Graceful `SIGTERM` + `stop-conv` with immediate concurrency slot release |
@@ -169,10 +170,10 @@ geminidock prune-history --keep 40 --dry-run
 #### Repository Tree
 ```text
 GeminiAppPlugin/
-├── plugin.json                  # Antigravity plugin manifest (v2.1.0)
+├── plugin.json                  # Antigravity plugin manifest (v2.2.0)
 ├── gemini-app-run               # Core scheduler, dual-lock FIFO queue, kqueue & CLI
 ├── ax_helper.swift              # macOS Accessibility, auto-approve & corner stealth engine
-├── mcp_server.py                # 6-tool zero-dependency MCP Server v2.1
+├── mcp_server.py                # 7-tool zero-dependency MCP Server v2.2 (incl. wait_any)
 ├── colab_mcp_bridge.py          # Google Colab MCP bridge
 ├── install.sh / uninstall.sh    # One-command build, deploy & uninstall scripts
 ├── setup-mcp.sh / setup-colab.sh
@@ -198,7 +199,8 @@ More documentation: [Setup Guide](./docs/setup.md) · [Reference](./docs/referen
 
 | Version | Highlights |
 | :--- | :--- |
-| **`v2.1`** | Auto confirmation card approval (`Allow in this chat` > `Allow once` > `Allow`), triple blank draft page guard, `<0.5s` in-lock atomic rename, zero-scroll first-screen batch inspection, active corner residence + 30s idle auto-hide, latest-40 unpinned history pruning, MCP `brief_path`/`text_path` + `max_result_chars=4000` + zero body when `running`, exit codes `20/21/23`, lean anti-shadowing skills, and removal of `run_status.py`/`MAIN-USE.md` |
+| **`v2.2`** | Upgraded MCP Server to **7 tools** with single-`kqueue` concurrent `wait_any(task_ids, wait_seconds=165, max_result_chars=300)`: monitors multiple parallel slots in one call, wakes immediately when any task reaches terminal state (returning compact output + `pending_task_ids`), eliminating serial `wait_done` host blocking; synced `SKILL.md`, `doctor.sh`, `install.sh`, and full unit tests |
+| **[`v2.1`](https://github.com/CaiJichang212/GeminiAppPlugin/releases/tag/v2.1)** | Auto confirmation card approval (`Allow in this chat` > `Allow once` > `Allow`), triple blank draft page guard, `<0.5s` in-lock atomic rename, zero-scroll first-screen batch inspection, active corner residence + 30s idle auto-hide, latest-40 unpinned history pruning, MCP `brief_path`/`text_path` + `max_result_chars=4000` + zero body when `running`, exit codes `20/21/23`, lean anti-shadowing skills, and removal of `run_status.py`/`MAIN-USE.md` |
 | **[`v2.0`](https://github.com/CaiJichang212/GeminiAppPlugin/releases/tag/v2.0)** | Complete GeminiDock v2.0 architecture: 1-task-1-conv isolation, 4-way FIFO + `kqueue` wakeup, `CFPreferences` bookmark pre-registration + LRU(20), Carbon/Neon/Helium routing & downgrade, corner stealth guard, and 6-tool MCP Server |
 | `v1.4.0` | Initial session-reuse prototype, 3-tool MCP server, and CLI runner |
 

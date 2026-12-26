@@ -1,8 +1,8 @@
 {
   "name": "gemini-app",
-  "displayName": "Gemini App (GeminiDock v2.1)",
-  "version": "2.1.0",
-  "description": "True-background macOS Gemini.app Task mode automation (v2.1): 1-task-1-dedicated-conversation isolation, triple blank draft page guard, <0.5s in-lock atomic renaming, auto confirmation card approval, zero-scroll first-screen batch inspection, active corner stealth residence + 30s idle auto-hide, latest-40 unpinned history pruning, Carbon/Neon smart routing with Helium downgrade, 4-way FIFO queue with kqueue wakeup, and 6-tool MCP (brief_path/text_path, max_result_chars=4000).",
+  "displayName": "Gemini App (GeminiDock v2.2)",
+  "version": "2.2.0",
+  "description": "True-background macOS Gemini.app Task mode automation (v2.2): 1-task-1-dedicated-conversation isolation, triple blank draft page guard, <0.5s in-lock atomic renaming, auto confirmation card approval, zero-scroll first-screen batch inspection, active corner stealth residence + 30s idle auto-hide, latest-40 unpinned history pruning, Carbon/Neon smart routing with Helium downgrade, 4-way FIFO queue with kqueue wakeup, and 7-tool MCP (brief_path/text_path, max_result_chars, concurrent wait_any).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "派发一个独立后台任务给 Gemini App（Carbon 模型）补齐当前模块的单元测试并等待结果",

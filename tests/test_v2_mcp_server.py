@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Unit tests for mcp_server.py v2.1:
-- 6 tools schema (model/task_type enums, brief_path, text_path, max_result_chars)
+"""Unit tests for mcp_server.py v2.2:
+- 7 tools schema (dispatch, followup, wait_done, wait_any, status, cancel, prune_history)
 - brief_path direct pass without deleting caller's file
 - running state zero-body output + global_slots
-- terminal kqueue wait_done wakeup (<0.8s) + max_result_chars=4000 truncation + no TOCTOU overwrite
+- terminal kqueue wait_done & wait_any wakeup (<0.8s) + max_result_chars truncation + no TOCTOU overwrite
 - missing required args safe isError (no KeyError) + quota_alert & tool_allowed_count exposure
 """
 
@@ -89,12 +89,12 @@ class TestMcpServerV2(unittest.TestCase):
         self.client.close()
         self.tmp.cleanup()
 
-    def test_initialize_six_tools_schema_and_validation(self):
+    def test_initialize_seven_tools_schema_and_validation(self):
         init = self.client.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}})
-        self.assertEqual(init["result"]["serverInfo"]["version"], "2.1.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "2.2.0")
         lst = self.client.rpc("tools/list")
         tools = {t["name"]: t for t in lst["result"]["tools"]}
-        self.assertEqual(set(tools.keys()), {"dispatch", "followup", "wait_done", "status", "cancel", "prune_history"})
+        self.assertEqual(set(tools.keys()), {"dispatch", "followup", "wait_done", "wait_any", "status", "cancel", "prune_history"})
 
         d_props = tools["dispatch"]["inputSchema"]["properties"]
         self.assertIn("brief_path", d_props)
@@ -106,12 +106,23 @@ class TestMcpServerV2(unittest.TestCase):
         f_props = tools["followup"]["inputSchema"]["properties"]
         self.assertIn("text_path", f_props)
         self.assertIn("max_result_chars", tools["wait_done"]["inputSchema"]["properties"])
+        wa_props = tools["wait_any"]["inputSchema"]["properties"]
+        self.assertIn("task_ids", wa_props)
+        self.assertIn("wait_seconds", wa_props)
+        self.assertIn("max_result_chars", wa_props)
+        self.assertEqual(wa_props["max_result_chars"]["default"], 300)
         self.assertIn("max_result_chars", tools["status"]["inputSchema"]["properties"])
 
         # Missing required args must return clean isError instead of JSON-RPC KeyError (-32603)
         bad = self.client.rpc("tools/call", {"name": "dispatch", "arguments": {}})
         self.assertNotIn("error", bad)
         self.assertTrue(bad["result"].get("isError"))
+
+        # wait_any empty / missing task_ids must return clean isError
+        for bad_args in ({}, {"task_ids": []}, {"task_ids": [""]}, {"task_ids": ["nonexistent_tid"]}):
+            bad_wa = self.client.rpc("tools/call", {"name": "wait_any", "arguments": bad_args})
+            self.assertNotIn("error", bad_wa)
+            self.assertTrue(bad_wa["result"].get("isError"), f"Expected isError for {bad_args}")
 
     def test_dispatch_brief_path_running_zero_body_wait_done_truncation_and_dir_filter(self):
         proj_a = self.root / "proj_a"
@@ -198,6 +209,100 @@ class TestMcpServerV2(unittest.TestCase):
         pr_body = json.loads(pr["result"]["content"][0]["text"])
         self.assertTrue(pr_body["dry_run"])
         self.assertEqual(pr_body["candidate_count"], 1)
+
+    def test_wait_any_first_completion_already_terminal_truncation_and_timeout(self):
+        proj1 = self.root / "proj_w1"
+        proj2 = self.root / "proj_w2"
+        proj1.mkdir()
+        proj2.mkdir()
+        b1 = self.root / "brief_w1.md"
+        b2 = self.root / "brief_w2.md"
+        b1.write_text("# Task 1\n写 DONE\n", encoding="utf-8")
+        b2.write_text("# Task 2\n写 DONE\n", encoding="utf-8")
+
+        r1 = self.client.rpc("tools/call", {
+            "name": "dispatch",
+            "arguments": {"dir": str(proj1), "brief_path": str(b1), "title": "并发1", "task_type": "code"},
+        })
+        r2 = self.client.rpc("tools/call", {
+            "name": "dispatch",
+            "arguments": {"dir": str(proj2), "brief_path": str(b2), "title": "并发2", "task_type": "code"},
+        })
+        self.assertFalse(r1["result"].get("isError", False))
+        self.assertFalse(r2["result"].get("isError", False))
+        m1 = json.loads(r1["result"]["content"][0]["text"])
+        m2 = json.loads(r2["result"]["content"][0]["text"])
+        tid1, tid2 = m1["task_id"], m2["task_id"]
+        rp1, rp2 = Path(m1["result_path"]), Path(m2["result_path"])
+
+        # 1. Normal first completion via kqueue + max_result_chars=300 truncation
+        long_payload = "HEAD_MARK\n" + ("B" * 2400) + "\nEND_MARK\nDONE\n"
+
+        def finish_second():
+            time.sleep(0.12)
+            rp2.write_text(long_payload, encoding="utf-8")
+
+        th = threading.Thread(target=finish_second)
+        th.start()
+        t0 = time.monotonic()
+        wa1 = self.client.rpc("tools/call", {
+            "name": "wait_any",
+            "arguments": {"task_ids": [tid1, tid2], "wait_seconds": 10, "max_result_chars": 300},
+        })
+        elapsed1 = time.monotonic() - t0
+        th.join()
+
+        self.assertFalse(wa1["result"].get("isError", False))
+        b_wa1 = json.loads(wa1["result"]["content"][0]["text"])
+        self.assertEqual(b_wa1["status"], "done")
+        self.assertEqual(b_wa1["completed_task_id"], tid2)
+        self.assertEqual(b_wa1["pending_task_ids"], [tid1])
+        self.assertTrue(b_wa1["result_truncated"])
+        self.assertIn("HEAD_MARK", b_wa1["result"])
+        self.assertIn("END_MARK", b_wa1["result"])
+        self.assertLess(len(b_wa1["result"]), 550)
+        self.assertGreater(b_wa1["result_total_chars"], 2400)
+        self.assertEqual(b_wa1["tasks"][tid1]["status"], "running")
+        self.assertEqual(b_wa1["tasks"][tid2]["status"], "done")
+        self.assertLess(elapsed1, 0.9)
+
+        # 2. Already-terminal immediate return when called again with [tid1, tid2]
+        t1 = time.monotonic()
+        wa2 = self.client.rpc("tools/call", {
+            "name": "wait_any",
+            "arguments": {"task_ids": [tid1, tid2], "wait_seconds": 10, "max_result_chars": 300},
+        })
+        elapsed2 = time.monotonic() - t1
+        b_wa2 = json.loads(wa2["result"]["content"][0]["text"])
+        self.assertEqual(b_wa2["status"], "done")
+        self.assertEqual(b_wa2["completed_task_id"], tid2)
+        self.assertEqual(b_wa2["pending_task_ids"], [tid1])
+        self.assertLess(elapsed2, 0.35)
+
+        # 3. Timeout returns status="timeout" and current snapshots of all pending tasks
+        wa_to = self.client.rpc("tools/call", {
+            "name": "wait_any",
+            "arguments": {"task_ids": [tid1], "wait_seconds": 0.25, "max_result_chars": 300},
+        })
+        self.assertFalse(wa_to["result"].get("isError", False))
+        b_to = json.loads(wa_to["result"]["content"][0]["text"])
+        self.assertEqual(b_to["status"], "timeout")
+        self.assertIsNone(b_to["completed_task_id"])
+        self.assertEqual(b_to["pending_task_ids"], [tid1])
+        self.assertEqual(b_to["tasks"][tid1]["status"], "running")
+
+        # 4. Finish tid1 cleanly and verify immediate completion return
+        rp1.write_text("TASK1_OK\nDONE\n", encoding="utf-8")
+        wa3 = self.client.rpc("tools/call", {
+            "name": "wait_any",
+            "arguments": {"task_ids": [tid1], "wait_seconds": 5, "max_result_chars": 300},
+        })
+        b_wa3 = json.loads(wa3["result"]["content"][0]["text"])
+        self.assertEqual(b_wa3["status"], "done")
+        self.assertEqual(b_wa3["completed_task_id"], tid1)
+        self.assertEqual(b_wa3["pending_task_ids"], [])
+        self.assertFalse(b_wa3["result_truncated"])
+        self.assertIn("TASK1_OK", b_wa3["result"])
 
 
 if __name__ == "__main__":
